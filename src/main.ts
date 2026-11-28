@@ -214,6 +214,46 @@ function renderRules() {
   const ol = $("#rule-list");
   ol.innerHTML = "";
   for (const s of sched?.rulesText ?? []) ol.append(el("li", "", s));
+  renderGraph();
+}
+
+/** 작업을 점으로, 선후를 선으로 그린다. 위에서 아래로 진행한다. */
+function renderGraph() {
+  const box = $("#graph");
+  if (!sched) { box.innerHTML = ""; return; }
+  const cal = sched.calendar;
+  const byId = new Map(sched.tasks.map((t) => [t.id, t]));
+  const rank = new Map<string, number>();
+  for (const t of sched.tasks.slice().sort((a, b) => a.baseStart - b.baseStart)) rank.set(t.id, Math.max(-1, ...t.preds.map((p) => rank.get(p) ?? -1)) + 1);
+  const rows: Task[][] = [];
+  for (const t of sched.tasks) (rows[rank.get(t.id)!] ??= []).push(t);
+  for (const r of rows) r.sort((a, b) => a.storeyIndex - b.storeyIndex);
+  const W = 352, NW = 108, NH = 34, GAP = 20;
+  const pos = new Map<string, { x: number; y: number }>();
+  rows.forEach((r, i) => r.forEach((t, j) => pos.set(t.id, { x: (W * (j + 0.5)) / r.length, y: i * (NH + GAP) + NH / 2 + 1 })));
+  const H = rows.length * (NH + GAP) - GAP + 2;
+  const driving = (p: Task, t: Task) => p.critical && t.critical && Math.abs(cal.snap(p.end + p.curing, t.outdoor) - t.start) < 1e-6;
+  let edges = "", nodes = "";
+  for (const t of sched.tasks) for (const pid of t.preds) {
+    const p = byId.get(pid)!, a = pos.get(pid)!, b = pos.get(t.id)!;
+    const y0 = a.y + NH / 2, y1 = b.y - NH / 2, ym = (y0 + y1) / 2;
+    edges += `<path class="${driving(p, t) ? "crit" : ""}" d="M${a.x},${y0} C${a.x},${ym} ${b.x},${ym} ${b.x},${y1}"/>`;
+  }
+  for (const t of sched.tasks) {
+    const { x, y } = pos.get(t.id)!;
+    const w = Math.min(NW, W / rows[rank.get(t.id)!].length - 8);
+    const storey = t.storeyIndex >= 0 && model ? model.storeys[t.storeyIndex].name : "";
+    const name = (storey && t.label.startsWith(storey) ? t.label.slice(storey.length).trim() : t.label);
+    nodes += `<g class="n${t.critical ? " crit" : ""}${t.id === selected ? " sel" : ""}" data-task="${t.id}"><rect x="${x - w / 2}" y="${y - NH / 2}" width="${w}" height="${NH}"/>` +
+      (storey && name !== t.label ? `<text class="s" x="${x}" y="${y - 3}">${storey}</text><text x="${x}" y="${y + 10}">${name}</text>` : `<text x="${x}" y="${y + 4}">${name}</text>`) + `</g>`;
+  }
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="작업의 선후 관계">${edges}${nodes}</svg>`;
+  box.querySelectorAll<SVGGElement>("g.n").forEach((g) => {
+    const id = g.dataset.task!;
+    g.addEventListener("pointerenter", () => { hoverTask = id; paint(); });
+    g.addEventListener("pointerleave", () => { hoverTask = null; paint(); });
+    g.addEventListener("click", () => { selected = id; day = byId.get(id)!.start; setPlaying(false); renderGantt(); renderGraph(); renderDetail(); update(); });
+  });
 }
 
 // ── 03 현장 조건 ───────────────────────────────────────────
@@ -277,7 +317,7 @@ function renderDetail() {
     if (v > 0) delays[t.id] = v; else delete delays[t.id];
     box.querySelector(".v")!.textContent = `${v}일`;
     sched = buildSchedule(model!.rows, model!.storeys, params, site, delays);
-    renderKpi(); renderGantt(); renderCalFacts(); update();
+    renderKpi(); renderGantt(); renderGraph(); renderCalFacts(); update();
   });
   inp.addEventListener("change", () => rebuild());
 }

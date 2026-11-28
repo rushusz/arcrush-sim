@@ -138,7 +138,7 @@ export class Viewer {
     const sphere = this.model.bbox.getBoundingSphere(new THREE.Sphere());
     const vFov = THREE.MathUtils.degToRad(this.camera.fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.camera.aspect);
-    const dist = (sphere.radius / Math.sin(Math.min(vFov, hFov) / 2)) * (this.camera.aspect < 1 ? 1.02 : 0.92);
+    const dist = (sphere.radius / Math.sin(Math.min(vFov, hFov) / 2)) * (this.camera.aspect < 1 ? 1.05 : 1.0);
     const dir = new THREE.Vector3(1, 0.5, 1).normalize();
     this.camera.position.copy(sphere.center).addScaledVector(dir, dist);
     this.camera.updateProjectionMatrix();
