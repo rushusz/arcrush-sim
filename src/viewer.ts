@@ -1,10 +1,14 @@
-// Three.js 뷰어: 장면, 카메라, 궤도 조작, 요소 상태 적용(숨김/진행/양생/완료/예정 윤곽), 마우스 피킹.
+// Three.js 뷰어: 흰 모형 위에 상태를 입힌다. 진행 중은 주황, 양생 중은 회색, 예정은 옅은 윤곽선.
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { LoadedModel } from "./ifc";
-import type { Schedule } from "./schedule";
 
 export type ElementState = "hidden" | "active" | "curing" | "done";
+
+const C = {
+  bg: 0xf6f5f2, done: 0xf0efeb, glass: 0xbfcad0, active: 0xff7a1a, curing: 0xb9b5ab, highlight: 0xffb37a,
+  edge: 0x4a4843, edgeGhost: 0xa9a59c, edgeActive: 0xa64300, grid: 0xe2e0da,
+};
 
 export class Viewer {
   renderer: THREE.WebGLRenderer;
@@ -13,41 +17,57 @@ export class Viewer {
   controls: OrbitControls;
   model: LoadedModel | null = null;
   private raycaster = new THREE.Raycaster();
-  private pointer = new THREE.Vector2();
+  private pointer = new THREE.Vector2(99, 99);
   private hovered: number | null = null;
+  private edges: THREE.LineSegments[] = [];
+  private sun: THREE.DirectionalLight;
+  private ground: THREE.Mesh;
+  private grid: THREE.GridHelper;
   onHover: ((expressID: number | null) => void) | null = null;
   showGhost = true;
 
-  private matActive = new THREE.MeshLambertMaterial({ color: 0xff7a1a, emissive: 0x552200, side: THREE.DoubleSide });
-  private matCuring = new THREE.MeshLambertMaterial({ color: 0x7a7f87, side: THREE.DoubleSide });
-  private matGhost = new THREE.MeshBasicMaterial({ color: 0x3b3e45, wireframe: true, transparent: true, opacity: 0.18 });
-  private matHighlight = new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0x666666, side: THREE.DoubleSide });
+  private matDone = new THREE.MeshLambertMaterial({ color: C.done, side: THREE.DoubleSide });
+  private matGlass = new THREE.MeshLambertMaterial({ color: C.glass, side: THREE.DoubleSide, transparent: true, opacity: 0.38, depthWrite: false });
+  private matActive = new THREE.MeshLambertMaterial({ color: C.active, side: THREE.DoubleSide });
+  private matCuring = new THREE.MeshLambertMaterial({ color: C.curing, side: THREE.DoubleSide });
+  private matHighlight = new THREE.MeshLambertMaterial({ color: C.highlight, side: THREE.DoubleSide });
+  private lineDone = new THREE.LineBasicMaterial({ color: C.edge, transparent: true, opacity: 0.55 });
+  private lineGhost = new THREE.LineBasicMaterial({ color: C.edgeGhost, transparent: true, opacity: 0.32 });
+  private lineActive = new THREE.LineBasicMaterial({ color: C.edgeActive });
 
   constructor(canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this.scene.background = new THREE.Color(0x111214);
-    this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 5000);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.scene.background = new THREE.Color(C.bg);
+    this.camera = new THREE.PerspectiveCamera(32, 1, 0.1, 5000);
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
+    this.controls.maxPolarAngle = Math.PI / 2 - 0.02;
 
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x333333, 0.9);
-    const dir = new THREE.DirectionalLight(0xffffff, 1.1);
-    dir.position.set(30, 60, 40);
-    this.scene.add(hemi, dir);
-    const grid = new THREE.GridHelper(60, 60, 0x2a2c31, 0x202226);
-    grid.position.y = -0.01;
-    this.scene.add(grid);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xd8d4cc, 1.5));
+    this.sun = new THREE.DirectionalLight(0xffffff, 1.6);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.bias = -0.0005;
+    this.scene.add(this.sun, this.sun.target);
+    this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.16 }));
+    this.ground.rotation.x = -Math.PI / 2;
+    this.ground.receiveShadow = true;
+    this.grid = new THREE.GridHelper(1, 1, C.grid, C.grid);
+    this.scene.add(this.ground, this.grid);
 
     canvas.addEventListener("pointermove", (e) => {
       const r = canvas.getBoundingClientRect();
       this.pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     });
-    canvas.addEventListener("pointerleave", () => { this.pointer.set(99, 99); });
+    canvas.addEventListener("pointerleave", () => { this.pointer.set(99, 99); if (this.hovered != null) { this.hovered = null; this.onHover?.(null); } });
 
     const resize = () => {
       const w = canvas.clientWidth, h = canvas.clientHeight;
+      if (!w || !h) return;
       this.renderer.setSize(w, h, false);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
@@ -58,50 +78,98 @@ export class Viewer {
   }
 
   setModel(m: LoadedModel) {
-    if (this.model) this.scene.remove(this.model.group);
+    if (this.model) {
+      this.scene.remove(this.model.group);
+      for (const e of this.edges) e.geometry.dispose();
+    }
     this.model = m;
+    this.edges = [];
+    for (const mesh of m.meshes) {
+      mesh.castShadow = !mesh.userData.glass;
+      mesh.receiveShadow = true;
+      const line = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry, 28), this.lineDone);
+      line.matrixAutoUpdate = false;
+      line.matrix.copy(mesh.matrix);
+      line.raycast = () => {};
+      mesh.userData.edges = line;
+      m.group.add(line);
+      this.edges.push(line);
+    }
+    m.group.updateMatrixWorld(true);
     this.scene.add(m.group);
+
     const size = m.bbox.getSize(new THREE.Vector3());
     const center = m.bbox.getCenter(new THREE.Vector3());
     const radius = Math.max(size.x, size.y, size.z);
-    this.camera.position.copy(center).add(new THREE.Vector3(radius * 1.1, radius * 0.8, radius * 1.1));
-    this.camera.near = radius / 200;
-    this.camera.far = radius * 50;
-    this.camera.updateProjectionMatrix();
-    this.controls.target.copy(center);
-    this.controls.update();
-    const grid = this.scene.children.find((c) => c instanceof THREE.GridHelper) as THREE.GridHelper | undefined;
-    if (grid) { grid.position.y = m.bbox.min.y - 0.01; grid.position.x = center.x; grid.position.z = center.z; }
+    // 바닥과 그림자
+    const g = radius * 6;
+    this.ground.scale.set(g, g, 1);
+    this.ground.position.set(center.x, m.bbox.min.y - 0.02, center.z);
+    this.scene.remove(this.grid);
+    const cell = radius > 60 ? 10 : radius > 25 ? 5 : 1;
+    const div = Math.ceil((radius * 3) / cell);
+    this.grid = new THREE.GridHelper(div * cell, div, C.grid, C.grid);
+    this.grid.position.set(center.x, m.bbox.min.y - 0.01, center.z);
+    this.scene.add(this.grid);
+    this.sun.position.copy(center).add(new THREE.Vector3(radius * 0.9, radius * 1.8, radius * 0.6));
+    this.sun.target.position.copy(center);
+    const sc = this.sun.shadow.camera;
+    sc.left = -radius * 1.5; sc.right = radius * 1.5; sc.top = radius * 1.5; sc.bottom = -radius * 1.5;
+    sc.near = 0.1; sc.far = radius * 6;
+    sc.updateProjectionMatrix();
+    this.camera.near = radius / 100;
+    this.camera.far = radius * 60;
+    this.resetView();
   }
 
-  /** day 시점의 상태를 모든 메시에 적용 */
-  applyDay(day: number, sched: Schedule, highlightTask: string | null) {
+  /** 기본 시점: 남동쪽 위에서 내려다보고, 모델이 화면에 꽉 차도록 거리를 맞춘다 */
+  resetView() {
+    if (!this.model) return;
+    const sphere = this.model.bbox.getBoundingSphere(new THREE.Sphere());
+    const vFov = THREE.MathUtils.degToRad(this.camera.fov);
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.camera.aspect);
+    const dist = (sphere.radius / Math.sin(Math.min(vFov, hFov) / 2)) * 0.92;
+    const dir = new THREE.Vector3(1, 0.62, 1).normalize();
+    this.camera.position.copy(sphere.center).addScaledVector(dir, dist);
+    this.camera.updateProjectionMatrix();
+    this.controls.target.copy(sphere.center);
+    this.controls.update();
+  }
+
+  /** 요소마다 상태를 정해 재질을 입힌다 */
+  apply(stateOf: (expressID: number) => ElementState, highlight?: ((expressID: number) => boolean) | null) {
     if (!this.model) return;
     for (const mesh of this.model.meshes) {
       const id = mesh.userData.expressID as number;
-      const es = sched.byElement.get(id);
-      let state: ElementState = "done";
-      if (es) {
-        if (day < es.start) state = "hidden";
-        else if (day < es.end) state = "active";
-        else if (day < es.curingEnd) state = "curing";
-      }
-      const hl = highlightTask && es?.task === highlightTask;
+      const state = stateOf(id);
+      const line = mesh.userData.edges as THREE.LineSegments;
       if (state === "hidden") {
-        mesh.visible = this.showGhost;
-        mesh.material = this.matGhost;
-      } else {
-        mesh.visible = true;
-        mesh.material = hl ? this.matHighlight : state === "active" ? this.matActive : state === "curing" ? this.matCuring : mesh.userData.baseMaterial;
+        mesh.visible = false;
+        line.visible = this.showGhost;
+        line.material = this.lineGhost;
+        continue;
       }
+      mesh.visible = true;
+      line.visible = true;
+      const hl = highlight?.(id);
+      if (hl) { mesh.material = this.matHighlight; line.material = this.lineActive; }
+      else if (state === "active") { mesh.material = this.matActive; line.material = this.lineActive; }
+      else if (state === "curing") { mesh.material = this.matCuring; line.material = this.lineDone; }
+      else { mesh.material = mesh.userData.glass ? this.matGlass : this.matDone; line.material = this.lineDone; }
     }
+  }
+
+  /** 지금 화면을 PNG로 */
+  snapshot(): string {
+    this.renderer.render(this.scene, this.camera);
+    return this.renderer.domElement.toDataURL("image/png");
   }
 
   private tick() {
     this.controls.update();
     if (this.model && this.pointer.x < 50) {
       this.raycaster.setFromCamera(this.pointer, this.camera);
-      const visible = this.model.meshes.filter((m) => m.visible && m.material !== this.matGhost);
+      const visible = this.model.meshes.filter((m) => m.visible);
       const hit = this.raycaster.intersectObjects(visible, false)[0];
       const id = hit ? (hit.object.userData.expressID as number) : null;
       if (id !== this.hovered) { this.hovered = id; this.onHover?.(id); }

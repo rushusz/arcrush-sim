@@ -22,11 +22,14 @@ export const OUTDOOR: Record<Trade, boolean> = {
 };
 
 // 공종 매핑 규칙 (순서대로 첫 일치)
-export interface TradeRule { match: (r: ElementRow, ctx: { topIndex: number }) => boolean; trade: Trade; label: string }
+// onFloor: 최상층의 슬래브가 그 층 벽의 아래쪽에 깔려 있는가. 그렇다면 지붕이 아니라 벽보다 먼저 치는 바닥이다.
+export interface RuleCtx { topIndex: number; onFloor: (r: ElementRow) => boolean }
+export interface TradeRule { match: (r: ElementRow, ctx: RuleCtx) => boolean; trade: Trade; label: string }
 export const TRADE_RULES: TradeRule[] = [
   { label: "IfcFooting · IfcPile", trade: "foundation", match: (r) => /^IFC(FOOTING|PILE)$/.test(r.ifcClass) },
-  { label: "IfcSlab(ROOF) · IfcRoof · 최상층 IfcMember/IfcSlab", trade: "roof",
-    match: (r, c) => r.ifcClass === "IFCROOF" || (r.ifcClass === "IFCSLAB" && r.predefinedType === "ROOF") || (r.storeyIndex === c.topIndex && /^IFC(MEMBER|SLAB)$/.test(r.ifcClass)) },
+  { label: "IfcRoof · IfcSlab(ROOF) · 최상층 벽 위의 IfcSlab/IfcMember", trade: "roof",
+    match: (r, c) => r.ifcClass === "IFCROOF" || (r.storeyIndex === c.topIndex && r.ifcClass === "IFCMEMBER")
+      || (r.ifcClass === "IFCSLAB" && (r.predefinedType === "ROOF" || r.storeyIndex === c.topIndex) && !c.onFloor(r)) },
   { label: "IfcWall* · IfcColumn", trade: "vertical", match: (r) => /^IFC(WALL|WALLSTANDARDCASE|WALLELEMENTEDCASE|COLUMN)$/.test(r.ifcClass) },
   { label: "IfcBeam · IfcSlab · IfcMember", trade: "horizontal", match: (r) => /^IFC(BEAM|SLAB|MEMBER)$/.test(r.ifcClass) },
   { label: "IfcStair · IfcStairFlight · IfcRamp", trade: "stair", match: (r) => /^IFC(STAIR|STAIRFLIGHT|RAMP|RAMPFLIGHT)$/.test(r.ifcClass) },
@@ -155,6 +158,7 @@ export interface Task {
   baseEnd: number;
   float: number;            // 준공을 밀지 않고 늦출 수 있는 작업일
   lateStart: number;        // 준공을 밀지 않는 가장 늦은 시작 (달력일)
+  lateEnd: number;          // 준공을 밀지 않는 가장 늦은 종료 (달력일)
   critical: boolean;
   elements: number[];       // expressID
 }
@@ -169,8 +173,16 @@ export interface Schedule {
   unclassified: ElementRow[];
 }
 
+const IS_VERTICAL = /^IFC(WALL|WALLSTANDARDCASE|WALLELEMENTEDCASE|COLUMN)$/;
+
 export function classify(rows: ElementRow[], storeys: Storey[]): Map<number, Trade> {
-  const ctx = { topIndex: storeys.length - 1 };
+  const topIndex = storeys.length - 1;
+  // 최상층 벽·기둥의 높이 범위. 슬래브의 가운데 높이가 이 범위의 아래쪽 절반에 있으면 바닥으로 본다.
+  const walls = rows.filter((r) => r.storeyIndex === topIndex && IS_VERTICAL.test(r.ifcClass) && r.yMin != null && r.yMax != null);
+  const base = Math.min(...walls.map((r) => r.yMin!));
+  const top = Math.max(...walls.map((r) => r.yMax!));
+  const onFloor = (r: ElementRow) => r.storeyIndex === topIndex && walls.length > 0 && r.yMin != null && r.yMax != null && (r.yMin + r.yMax) / 2 <= (base + top) / 2;
+  const ctx: RuleCtx = { topIndex, onFloor };
   const out = new Map<number, Trade>();
   for (const r of rows) {
     const rule = TRADE_RULES.find((t) => t.match(r, ctx))!;
@@ -179,12 +191,12 @@ export function classify(rows: ElementRow[], storeys: Storey[]): Map<number, Tra
   return out;
 }
 
-interface Times { es: Map<string, number>; ef: Map<string, number>; ls: Map<string, number>; total: number }
+interface Times { es: Map<string, number>; ef: Map<string, number>; ls: Map<string, number>; lf: Map<string, number>; total: number }
 
 /** 전진 계산으로 가장 이른 시작·종료를, 후진 계산으로 가장 늦은 시작을 구한다. */
 function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Record<string, number>): Times {
   const dur = (t: Task) => t.duration + Math.max(0, delays[t.id] ?? 0);
-  const es = new Map<string, number>(), ef = new Map<string, number>(), ls = new Map<string, number>();
+  const es = new Map<string, number>(), ef = new Map<string, number>(), ls = new Map<string, number>(), lf = new Map<string, number>();
   for (const t of order) {
     let s = 0;
     for (const p of t.preds) s = Math.max(s, ef.get(p)! + byId.get(p)!.curing);
@@ -197,10 +209,11 @@ function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Re
   for (const t of order) for (const p of t.preds) succs.set(p, [...(succs.get(p) ?? []), t.id]);
   for (let i = order.length - 1; i >= 0; i--) {
     const t = order[i];
-    const lf = Math.min(total, ...(succs.get(t.id) ?? []).map((s) => ls.get(s)! - t.curing));
-    ls.set(t.id, cal.retreat(lf, dur(t), t.outdoor));
+    const f = Math.min(total, ...(succs.get(t.id) ?? []).map((s) => ls.get(s)! - t.curing));
+    lf.set(t.id, f);
+    ls.set(t.id, cal.retreat(f, dur(t), t.outdoor));
   }
-  return { es, ef, ls, total };
+  return { es, ef, ls, lf, total };
 }
 
 export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, site: Site, delays: Record<string, number> = {}): Schedule {
@@ -209,7 +222,7 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, 
   const tasks = new Map<string, Task>();
   const mk = (id: string, label: string, trade: Trade, storeyIndex: number, duration: number, preds: string[], curing = 0) => {
     tasks.set(id, { id, label, trade, outdoor: OUTDOOR[trade], storeyIndex, duration, delay: 0, curing, preds,
-      start: 0, end: 0, baseStart: 0, baseEnd: 0, float: 0, lateStart: 0, critical: false, elements: [] });
+      start: 0, end: 0, baseStart: 0, baseEnd: 0, float: 0, lateStart: 0, lateEnd: 0, critical: false, elements: [] });
   };
   const sName = (i: number) => (i >= 0 && i < n ? storeys[i].name : "전체");
 
@@ -290,14 +303,32 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, 
     t.start = cur.es.get(t.id)!;
     t.end = cur.ef.get(t.id)!;
     t.lateStart = Math.max(t.start, cur.ls.get(t.id)!);
+    t.lateEnd = Math.max(t.end, cur.lf.get(t.id)!);
     t.float = cal.workBetween(t.start, t.lateStart, t.outdoor);
     t.critical = t.float < 0.01;
   });
+  // 주공정: 준공일을 결정하는 작업의 연쇄. 가장 늦게 끝나는 작업에서 시작해, 그 시작 시각을 결정한 선행 작업을 거슬러 올라간다.
+  // 쉬는 날에 걸려 작업일 하루쯤의 틈이 생긴 작업도 이 연쇄에 들어간다.
+  const stack = order.filter((t) => cur.total - t.end < 1e-6);
+  const seen = new Set<string>();
+  while (stack.length) {
+    const t = stack.pop()!;
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    t.critical = true;
+    for (const pid of t.preds) {
+      const pt = tasks.get(pid)!;
+      if (Math.abs(cal.snap(pt.end + pt.curing, t.outdoor) - t.start) < 1e-6) stack.push(pt);
+    }
+  }
 
-  // 요소별 시각: 작업 안에서 ID 순으로 균등 분산
+  // 요소별 시각: 작업 안에서 아래에서 위로, 같은 높이는 한쪽에서 다른 쪽으로 균등 분산
   const byElement = new Map<number, ElementSchedule>();
+  const rowOf = new Map(rows.map((r) => [r.expressID, r]));
+  const key = (id: number) => { const r = rowOf.get(id)!; return [Math.round((r.yMin ?? 0) * 2), Math.round((r.cx ?? 0) * 2), Math.round((r.cz ?? 0) * 2), id]; };
+  const byPlace = (a: number, b: number) => { const ka = key(a), kb = key(b); for (let i = 0; i < 4; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i]; return 0; };
   for (const t of order) {
-    const els = t.elements.slice().sort((a, b) => a - b);
+    const els = t.elements.slice().sort(byPlace);
     const m = Math.max(els.length, 1);
     const d = t.duration + t.delay;
     els.forEach((id, k) => {
@@ -308,12 +339,12 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, 
   }
 
   const rulesText = [
-    "기초 → 1층 수평재 → 1층 수직재 → 2층 수평재 → … → 지붕 (층별 골조 사이클)",
+    "기초 → 1층 수평재 → 1층 수직재 → 2층 수평재 → … → 지붕 (층마다 바닥을 치고 벽과 기둥을 세운다)",
     `수평재(슬래브·보)를 친 뒤 ${p.curingDays}일 동안 양생하고, 그 뒤에 다음 공정을 시작한다. 양생은 쉬는 날에도 진행된다`,
-    `외피·창호는 해당 층 위로 ${p.envelopeLag}개 층의 수직재가 끝난 뒤 시작 (최상층은 지붕 후)`,
-    "마감은 그 층의 외피·창호와 지붕이 모두 끝난 뒤 시작",
+    `외피·창호는 그 층 위로 ${p.envelopeLag}개 층의 수직재가 끝난 뒤 시작한다 (최상층은 지붕 뒤)`,
+    "마감은 그 층의 외피·창호와 지붕이 모두 끝난 뒤 시작한다",
     "비가 오는 날에는 기초·골조·지붕·외피 작업을 쉬고, 마감은 계속한다",
-    "같은 작업 안의 요소는 ID 순으로 균등하게 나누어 순차 등장 (실제 시공 구역 분할이 아님)",
+    "같은 작업 안의 요소는 아래에서 위로, 한쪽에서 다른 쪽으로 차례로 나타난다 (실제 시공 구역 분할이 아니다)",
   ];
 
   const tasksOut = order.slice().sort((a, b) => a.baseStart - b.baseStart || order.indexOf(a) - order.indexOf(b));

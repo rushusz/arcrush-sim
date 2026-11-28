@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>공정 시뮬레이터 v0.2 — arcrush</title>
+    <title>공정 시뮬레이터 — arcrush</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.png" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -18,76 +18,129 @@
   </head>
   <body>
     <header id="top">
-      <div class="brand"><a class="wm" href="https://arcrush.kr" aria-label="arcrush"><i class="a">ar</i><i class="c">c</i><i class="r">rush</i></a> <span class="sep">·</span> 공정 시뮬레이터 <span class="ver">v0.2</span></div>
+      <div class="brand"><a class="wm" href="https://arcrush.kr" aria-label="arcrush"><i class="a">ar</i><i class="c">c</i><i class="r">rush</i></a><span class="sep">/</span><span class="tool">공정 시뮬레이터</span><span class="ver">v0.3</span></div>
       <div class="controls">
-        <label>샘플
-          <select id="model-select">
-            <option value="/models/duplex.ifc">Duplex Apartment (IFC2X3, 4층)</option>
-            <option value="/models/fzk-haus.ifc">FZK-Haus (IFC4, 2층)</option>
-          </select>
+        <label class="sel">모델
+          <select id="model-select"></select>
         </label>
         <label class="file">내 IFC 열기<input id="file-input" type="file" accept=".ifc" /></label>
-        <span id="status">준비 중…</span>
       </div>
     </header>
 
+    <nav id="steps" aria-label="단계">
+      <button type="button" data-step="1"><i>01</i>모델 읽기</button>
+      <button type="button" data-step="2"><i>02</i>순서</button>
+      <button type="button" data-step="3"><i>03</i>현장 조건</button>
+      <button type="button" data-step="4"><i>04</i>지연</button>
+      <button type="button" data-step="5"><i>05</i>재생</button>
+      <span id="status" role="status"></span>
+    </nav>
+
     <main>
-      <aside id="left">
-        <h2>공정표 <small id="gantt-meta"></small></h2>
-        <div id="summary"></div>
-        <div id="gantt"></div>
-        <div id="gantt-legend">
-          <span><i class="lg lg-crit"></i>주공정</span>
-          <span><i class="lg lg-norm"></i>여유 있는 작업</span>
-          <span><i class="lg lg-float"></i>여유</span>
-          <span><i class="lg lg-base"></i>지연 전</span>
+      <aside id="panel">
+        <div id="step-head">
+          <p id="s-no"></p>
+          <h1 id="s-title"></h1>
+          <p id="s-lead"></p>
         </div>
-        <div id="task-detail"></div>
+
+        <section class="step" data-step="1">
+          <dl id="facts" class="facts"></dl>
+          <h3>층과 공종 <small>칸에 올리면 그 부재가 표시된다</small></h3>
+          <div class="scroll-x"><table id="matrix" class="matrix"></table></div>
+          <h3>분류 규칙 <small>위에서부터 처음 맞는 것</small></h3>
+          <table id="trade-table" class="rules"></table>
+          <h3>공정에서 뺀 것</h3>
+          <p id="unclassified" class="note"></p>
+          <h3>모델 출처</h3>
+          <p id="source" class="note"></p>
+        </section>
+
+        <section class="step" data-step="2">
+          <h3>선후 규칙</h3>
+          <ol id="rule-list" class="rule-list"></ol>
+          <h3>공종별 공기 <small>작업일</small></h3>
+          <div id="params" class="ctl"></div>
+          <p class="note">공기는 직접 정하는 가정값이다. 수량 산출을 거친 값이 아니다.</p>
+        </section>
+
+        <section class="step" data-step="3">
+          <h3>현장 조건</h3>
+          <div id="site" class="ctl"></div>
+          <dl id="cal-facts" class="facts"></dl>
+          <p class="note">비로 쉬는 날은 넣은 수를 한 달 안에 고르게 놓는다. 실제 기상 자료가 아니다. 비가 오면 기초·골조·지붕·외피는 쉬고 마감은 계속한다.</p>
+        </section>
+
+        <section class="step" data-step="4">
+          <div id="delay-summary"></div>
+          <h3>작업 <small>공정표에서 작업을 누른다</small></h3>
+          <div id="task-detail"></div>
+          <h3>넣은 지연</h3>
+          <ul id="delay-list" class="delay-list"></ul>
+          <p class="note">지연은 그 작업의 공기가 늘어나는 것으로 본다. 여유는 작업일로 센다.</p>
+        </section>
+
+        <section class="step" data-step="5">
+          <div id="now-big"></div>
+          <h3>층별 진행 <small>부재 수 기준</small></h3>
+          <div id="storey-bars"></div>
+          <h3>내보내기</h3>
+          <div class="btns">
+            <button type="button" id="save-png">화면 그림 (PNG)</button>
+            <button type="button" id="save-csv">공정표 (CSV)</button>
+          </div>
+        </section>
+
+        <div id="step-nav">
+          <button type="button" id="prev-step">← 이전</button>
+          <button type="button" id="next-step" class="primary">다음 →</button>
+        </div>
       </aside>
 
-      <section id="viewport">
-        <canvas id="canvas"></canvas>
-        <div id="legend">
-          <span><i class="sw sw-active"></i>진행 중</span>
-          <span><i class="sw sw-curing"></i>양생 중</span>
-          <span><i class="sw sw-done"></i>완료</span>
-          <span><i class="sw sw-ghost"></i>예정(윤곽)</span>
+      <section id="stage">
+        <div id="viewport">
+          <canvas id="canvas"></canvas>
+          <div id="kpi"></div>
+          <div id="legend">
+            <span><i class="sw sw-active"></i>진행 중</span>
+            <span><i class="sw sw-curing"></i>양생 중</span>
+            <span><i class="sw sw-done"></i>완료</span>
+            <span><i class="sw sw-ghost"></i>예정</span>
+          </div>
+          <div id="hover-info"></div>
+          <button type="button" id="reset-view" title="처음 시점으로">시점 되돌리기</button>
         </div>
-        <div id="hover-info"></div>
+        <div id="dock">
+          <div id="transport">
+            <button type="button" id="play" title="재생/일시정지">▶</button>
+            <div class="readout"><span id="day-label"></span><span id="phase-label"></span></div>
+            <div id="gantt-legend">
+              <span><i class="lg lg-crit"></i>주공정</span>
+              <span><i class="lg lg-norm"></i>여유 있는 작업</span>
+              <span><i class="lg lg-cure"></i>양생</span>
+              <span><i class="lg lg-float"></i>여유</span>
+              <span><i class="lg lg-off"></i>쉬는 날</span>
+            </div>
+            <label class="speed">속도
+              <select id="speed">
+                <option value="2" selected>2일/초</option>
+                <option value="5">5일/초</option>
+                <option value="10">10일/초</option>
+              </select>
+            </label>
+            <label class="ghost-toggle"><input id="ghost" type="checkbox" checked /> 예정 윤곽</label>
+          </div>
+          <div id="gantt-wrap">
+            <div id="axis"><div id="axis-ticks"></div></div>
+            <div id="gantt-body">
+              <div id="gantt"></div>
+              <div id="shade"></div>
+              <div id="playhead"></div>
+            </div>
+          </div>
+        </div>
       </section>
-
-      <aside id="right">
-        <h2>규칙</h2>
-        <p class="note">공정 순서는 모델의 층·부재 종류와 아래 규칙에서 자동으로 만든다. 공기와 쉬는 날은 직접 정하는 가정값이며, 수량 산출을 거친 값이 아니다.</p>
-        <h3>현장 조건</h3>
-        <div id="site"></div>
-        <p class="note small">비로 쉬는 날은 한 달 안에 고르게 놓는다. 실제 기상 자료가 아니다.</p>
-        <h3>공종별 공기 (작업일)</h3>
-        <div id="params"></div>
-        <h3>공종 매핑</h3>
-        <table id="trade-table"></table>
-        <h3>선후행 규칙</h3>
-        <ul id="rule-list"></ul>
-        <h3>미분류</h3>
-        <div id="unclassified" class="note">—</div>
-        <h3>샘플 모델 출처</h3>
-        <p class="note small">Duplex Apartment: BSI (2020) “Duplex Apartment Test Files,” buildingSMART International, CC BY 4.0. <a href="https://github.com/buildingsmart-community/Community-Sample-Test-Files" target="_blank" rel="noopener">저장소</a><br />AC20-FZK-Haus: Karlsruhe Institute of Technology (KIT)</p>
-      </aside>
     </main>
-
-    <footer id="timeline">
-      <button id="play" title="재생/일시정지">▶</button>
-      <input id="day" type="range" min="0" max="100" value="0" step="0.25" />
-      <div class="readout"><span id="day-label">0일</span><span id="phase-label"></span></div>
-      <label class="speed">속도
-        <select id="speed">
-          <option value="2" selected>2일/초</option>
-          <option value="5">5일/초</option>
-          <option value="10">10일/초</option>
-        </select>
-      </label>
-      <label class="ghost-toggle"><input id="ghost" type="checkbox" checked /> 예정 윤곽</label>
-    </footer>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

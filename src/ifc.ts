@@ -13,6 +13,11 @@ export interface ElementRow {
   storeyIndex: number;       // 아래층부터 0; 층 미상이면 -1
   storeyName: string;
   elevation: number | null;
+  // 형상의 범위(모델 좌표, y가 높이). 형상이 없으면 null
+  yMin: number | null;
+  yMax: number | null;
+  cx: number | null;
+  cz: number | null;
 }
 export interface LoadedModel {
   schema: string;
@@ -129,6 +134,7 @@ export async function loadIfc(bytes: Uint8Array, onProgress?: (msg: string) => v
         storeyIndex: sIndex,
         storeyName: sIndex >= 0 ? storeys[sIndex].name : "(층 미상)",
         elevation: sIndex >= 0 ? storeys[sIndex].elevation : null,
+        yMin: null, yMax: null, cx: null, cz: null,
       });
     }
 
@@ -177,6 +183,7 @@ export async function loadIfc(bytes: Uint8Array, onProgress?: (msg: string) => v
         mesh.matrix.fromArray(pg.flatTransformation);
         mesh.userData.expressID = flat.expressID;
         mesh.userData.baseMaterial = mat;
+        mesh.userData.glass = pg.color.w < 1;
         group.add(mesh);
         meshes.push(mesh);
         g.delete();
@@ -184,6 +191,21 @@ export async function loadIfc(bytes: Uint8Array, onProgress?: (msg: string) => v
     });
     group.updateMatrixWorld(true);
     const bbox = new THREE.Box3().setFromObject(group);
+    // 요소별 형상 범위
+    const boxes = new Map<number, THREE.Box3>();
+    const tmp = new THREE.Box3();
+    for (const mesh of meshes) {
+      mesh.geometry.computeBoundingBox();
+      tmp.copy(mesh.geometry.boundingBox!).applyMatrix4(mesh.matrix);
+      const id = mesh.userData.expressID as number;
+      const b = boxes.get(id);
+      if (b) b.union(tmp); else boxes.set(id, tmp.clone());
+    }
+    for (const r of rows) {
+      const b = boxes.get(r.expressID);
+      if (!b) continue;
+      r.yMin = b.min.y; r.yMax = b.max.y; r.cx = (b.min.x + b.max.x) / 2; r.cz = (b.min.z + b.max.z) / 2;
+    }
     return { schema, storeys, rows, meshes, group, bbox, skipped };
   } finally {
     ifc.CloseModel(modelID);

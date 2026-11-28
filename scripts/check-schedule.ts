@@ -6,7 +6,7 @@ const storeys = [0, 1, 2].map((i) => ({ expressID: 900 + i, name: `L${i}`, eleva
 let id = 1;
 const row = (ifcClass: string, storeyIndex: number) => ({
   expressID: id++, globalId: null, ifcClass, predefinedType: null, name: null,
-  storeyID: storeyIndex >= 0 ? 900 + storeyIndex : null, storeyIndex, storeyName: `L${storeyIndex}`, elevation: null,
+  storeyID: storeyIndex >= 0 ? 900 + storeyIndex : null, storeyIndex, storeyName: `L${storeyIndex}`, elevation: null, yMin: null, yMax: null, cx: null, cz: null,
 });
 const rows = [row("IFCFOOTING", -1), row("IFCSLAB", 2)];
 for (const s of [0, 1]) for (const c of ["IFCSLAB", "IFCWALL", "IFCSTAIR", "IFCWINDOW", "IFCCOVERING"]) rows.push(row(c, s));
@@ -64,5 +64,16 @@ for (const workweek of [5, 6, 7] as const) for (const rainDays of [0, 4, 9]) for
     for (const p of x.preds) assert.ok(x.start + 1e-6 >= s.tasks.find((y) => y.id === p)!.end, `${x.id} 선후`);
   }
   assert.ok(s.totalDays + 1e-6 >= s.baseTotalDays, "지연은 준공을 앞당기지 않는다");
+}
+// 7. 최상층 벽 아래에 깔린 슬래브는 지붕이 아니라 바닥이다: 아래층 벽 → 그 슬래브 → 최상층 벽
+{
+  const rs = rows.map((r) => ({ ...r }));
+  const slab = rs.find((r) => r.ifcClass === "IFCSLAB" && r.storeyIndex === 2)!;
+  Object.assign(slab, { yMin: 6, yMax: 6.3, predefinedType: "ROOF" });
+  rs.push({ ...row("IFCWALL", 2), yMin: 6.3, yMax: 9 });
+  const s = buildSchedule(rs as any, storeys, P0, everyDay);
+  const t = Object.fromEntries(s.tasks.map((x) => [x.id, x]));
+  assert.ok(t.H2 && t.V2 && !t.ROOF, "옥상 바닥은 수평재, 지붕 작업은 없다");
+  assert.ok(t.V1.end <= t.H2.start && t.H2.end <= t.V2.start, "아래층 벽 → 옥상 바닥 → 옥상 벽");
 }
 console.log("일정 엔진 검산 통과");

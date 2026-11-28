@@ -1,161 +1,362 @@
 import { loadIfc, type LoadedModel } from "./ifc";
-import { buildSchedule, DEFAULT_PARAMS, PARAM_META, TRADE_LABEL, TRADE_RULES, type Params, type Schedule, type Site, type Task } from "./schedule";
-import { Viewer } from "./viewer";
+import { buildSchedule, classify, DEFAULT_PARAMS, PARAM_META, TRADE_LABEL, TRADE_RULES, type Params, type Schedule, type Site, type Task, type Trade } from "./schedule";
+import { Viewer, type ElementState } from "./viewer";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
-const statusEl = $("#status");
-const viewer = new Viewer($("#canvas"));
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", html = "") => { const e = document.createElement(tag); if (cls) e.className = cls; if (html) e.innerHTML = html; return e; };
+
+// ── 모델 목록 ─────────────────────────────────────────────
+interface ModelEntry { url: string; name: string; source: string }
+const MODELS: ModelEntry[] = [
+  { url: "/models/duplex.ifc", name: "Duplex Apartment",
+    source: `BSI (2020) “Duplex Apartment Test Files,” buildingSMART International. CC BY 4.0. <a href="https://github.com/buildingsmart-community/Community-Sample-Test-Files" target="_blank" rel="noopener">저장소</a>` },
+  { url: "/models/fzk-haus.ifc", name: "FZK-Haus", source: "AC20-FZK-Haus, Karlsruhe Institute of Technology (KIT)" },
+];
+
+// ── 단계 ─────────────────────────────────────────────────
+const STEPS = [
+  { title: "모델에는 무엇이 들어 있나", lead: "IFC 파일은 건물을 부재 하나하나의 목록으로 담는다. 부재마다 종류와 층이 적혀 있어서, 이것을 읽으면 무엇을 어디에 짓는지 알 수 있다." },
+  { title: "어떤 순서로 짓나", lead: "아래층이 있어야 위층을 올리고, 골조가 서야 창을 단다. 이런 선후 관계를 규칙으로 적어 두면 모델에서 공정표가 만들어진다." },
+  { title: "언제 일하고 언제 쉬나", lead: "현장은 달력 위에서 움직인다. 쉬는 날과 비 오는 날, 콘크리트가 굳는 시간을 넣으면 같은 순서라도 준공일이 달라진다." },
+  { title: "하나가 늦으면 얼마나 밀리나", lead: "여유가 없는 작업을 이은 길이 주공정이다. 주공정의 작업이 늦으면 준공이 그만큼 밀리고, 여유가 있는 작업은 그 안에서 늦어도 준공일이 그대로다." },
+  { title: "지어지는 과정", lead: "도면은 완성된 건물을 보여 주고, 재생은 그 건물이 생기는 순서를 보여 준다." },
+];
 
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 
+const viewer = new Viewer($("#canvas"));
 let model: LoadedModel | null = null;
+let modelName = "";
+let modelSource = "";
+let trades = new Map<number, Trade>();
 let sched: Schedule | null = null;
 let params: Params = { ...DEFAULT_PARAMS };
 let site: Site = { startDate: today(), workweek: 6, rainDays: 0 };
 let delays: Record<string, number> = {};
 let selected: string | null = null;
+let step = 1;
 let day = 0;
 let playing = false;
 let hoverTask: string | null = null;
+let hoverCell: { trade?: Trade; storey?: number } | null = null;
 let lastT = performance.now();
 
-const dayInput = $<HTMLInputElement>("#day");
 const playBtn = $<HTMLButtonElement>("#play");
 const speedSel = $<HTMLSelectElement>("#speed");
 const ghostChk = $<HTMLInputElement>("#ghost");
-const rowById = () => new Map(model!.rows.map((r) => [r.expressID, r]));
-
-function setStatus(s: string) { statusEl.textContent = s; }
+const setStatus = (s: string) => { $("#status").textContent = s; };
 
 // 날짜 표기. t는 착공일 0시부터 센 달력일이다.
 const DOW = ["일", "월", "화", "수", "목", "금", "토"];
 const md = (d: Date) => `${d.getUTCMonth() + 1}.${d.getUTCDate()}`;
 const ymd = (d: Date) => `${d.getUTCFullYear()}.${d.getUTCMonth() + 1}.${d.getUTCDate()}`;
-const startDay = (t: number) => Math.floor(t + 1e-9);            // 그 시각이 속한 날
-const endDay = (t: number) => Math.max(0, Math.ceil(t - 1e-9) - 1); // 그 시각에 끝난 작업의 마지막 날
+const iso = (d: Date) => d.toISOString().slice(0, 10);
+const startDay = (t: number) => Math.floor(t + 1e-9);
+const endDay = (t: number) => Math.max(0, Math.ceil(t - 1e-9) - 1);
 const days = (x: number) => `${Math.round(x * 10) / 10}일`;
 
-async function openBytes(bytes: Uint8Array, name: string) {
+// ── 모델 열기 ─────────────────────────────────────────────
+async function openBytes(bytes: Uint8Array, name: string, source: string) {
   try {
     setStatus(`${name} 읽는 중…`);
     const t0 = performance.now();
     const m = await loadIfc(bytes, setStatus);
-    model = m;
+    model = m; modelName = name; modelSource = source;
+    trades = classify(m.rows, m.storeys);
     viewer.setModel(m);
-    delays = {}; selected = null;
-    day = 0; playing = false; playBtn.textContent = "▶";
+    delays = {}; selected = null; day = 0; setPlaying(false);
+    renderModelStep();
     rebuild();
-    const ms = Math.round(performance.now() - t0);
-    setStatus(`${name} · ${m.schema} · ${m.rows.length}개 요소 · ${m.storeys.length}개 층 · ${ms}ms`);
+    setStatus(`${m.rows.length}개 부재 · ${Math.round(performance.now() - t0)}ms`);
   } catch (e) {
     console.error(e);
     setStatus(`열기 실패: ${(e as Error).message}`);
   }
 }
-
-async function openUrl(url: string) {
-  const res = await fetch(url);
-  const buf = new Uint8Array(await res.arrayBuffer());
-  await openBytes(buf, url.split("/").pop() ?? url);
+async function openEntry(m: ModelEntry) {
+  const res = await fetch(m.url);
+  await openBytes(new Uint8Array(await res.arrayBuffer()), m.name, m.source);
 }
 
+// ── 계산과 그리기 ──────────────────────────────────────────
 function rebuild() {
   if (!model) return;
   sched = buildSchedule(model.rows, model.storeys, params, site, delays);
   if (selected && !sched.tasks.some((t) => t.id === selected)) selected = null;
   day = Math.min(day, sched.totalDays);
-  dayInput.max = String(Math.ceil(sched.totalDays));
-  renderSummary();
+  renderKpi();
   renderGantt();
-  renderDetail();
-  renderRuleTexts();
+  renderRules();
+  renderCalFacts();
+  renderDelay();
+  renderStoreyBars();
   update();
+}
+
+function stateAt(id: number): ElementState {
+  const es = sched!.byElement.get(id);
+  if (!es) return "done";
+  if (day < es.start) return "hidden";
+  if (day < es.end) return "active";
+  if (day < es.curingEnd) return "curing";
+  return "done";
+}
+
+function paint() {
+  if (!model || !sched) return;
+  viewer.showGhost = ghostChk.checked;
+  if (step === 1) {
+    const rowOf = new Map(model.rows.map((r) => [r.expressID, r]));
+    const h = hoverCell;
+    viewer.apply(() => "done", h ? (id) => {
+      const r = rowOf.get(id);
+      return !!r && (h.trade == null || trades.get(id) === h.trade) && (h.storey == null || r.storeyIndex === h.storey);
+    } : null);
+  } else {
+    const ht = hoverTask;
+    viewer.apply(stateAt, ht ? (id) => sched!.byElement.get(id)?.task === ht : null);
+  }
 }
 
 function update() {
   if (!model || !sched) return;
   const cal = sched.calendar;
-  viewer.showGhost = ghostChk.checked;
-  viewer.applyDay(day, sched, hoverTask);
-  dayInput.value = String(day);
+  paint();
   const done = day >= sched.totalDays;
   const k = done ? endDay(sched.totalDays) : startDay(day);
   const d = cal.date(k);
-  $("#day-label").textContent = `${ymd(d)} (${DOW[d.getUTCDay()]}) · ${k + 1}일째 / ${Math.ceil(sched.totalDays)}일`;
   const cur = sched.tasks.filter((t) => day >= t.start && day < t.end);
   const kind = cal.kind(k);
   const names = cur.map((t) => t.label).join(" · ");
-  $("#phase-label").textContent = done ? "준공" : kind === "off" ? `휴무${names ? " · " + names : ""}`
+  const phase = done ? "준공" : kind === "off" ? `쉬는 날${names ? " · " + names : ""}`
     : kind === "rain" ? `비 · 외부 작업 쉼${names ? " · " + names : ""}` : names || "양생 대기";
-  const pct = (day / sched.totalDays) * 100;
-  document.querySelectorAll<HTMLElement>(".g-now").forEach((el) => { el.style.left = `${pct}%`; });
+  $("#day-label").textContent = `${ymd(d)} (${DOW[d.getUTCDay()]}) · ${k + 1}일째 / ${Math.ceil(sched.totalDays)}일`;
+  $("#phase-label").textContent = phase;
+  $("#gantt-body").style.setProperty("--p", String(day / sched.totalDays));
+  $("#axis").style.setProperty("--p", String(day / sched.totalDays));
   const curIds = new Set(cur.map((t) => t.id));
-  document.querySelectorAll<HTMLElement>(".g-bar").forEach((el) => el.classList.toggle("cur", curIds.has(el.dataset.task!)));
+  document.querySelectorAll<HTMLElement>(".g-bar").forEach((b) => b.classList.toggle("cur", curIds.has(b.dataset.task!)));
+  if (step === 5) {
+    $("#now-big").innerHTML = `<b>${ymd(d)}</b><span>${DOW[d.getUTCDay()]}요일 · ${k + 1}일째</span><em>${phase}</em>`;
+    updateStoreyBars();
+  }
 }
 
-function renderSummary() {
+function renderKpi() {
+  if (!model || !sched) return;
+  const box = $("#kpi");
+  if (step === 1) {
+    const used = new Set(trades.values());
+    box.innerHTML = kpi("부재", `${model.rows.length}`, "개") + kpi("층", `${model.storeys.length}`, "개") + kpi("공종", `${used.size}`, "가지");
+    return;
+  }
+  const cal = sched.calendar;
+  const slip = sched.totalDays - sched.baseTotalDays;
+  const crit = sched.tasks.filter((t) => t.critical).length;
+  box.innerHTML = kpi("준공", md(cal.date(endDay(sched.totalDays))), `${cal.date(endDay(sched.totalDays)).getUTCFullYear()}`)
+    + kpi("기간", `${Math.ceil(sched.totalDays)}`, "일")
+    + kpi("주공정", `${crit}`, `/ ${sched.tasks.length} 작업`)
+    + (slip > 0.01 ? kpi("지연", `+${Math.round(slip * 10) / 10}`, "일", true) : "");
+}
+const kpi = (label: string, value: string, unit: string, accent = false) =>
+  `<div class="k${accent ? " accent" : ""}"><span>${label}</span><b>${value}</b><small>${unit}</small></div>`;
+
+// ── 01 모델 읽기 ───────────────────────────────────────────
+function renderModelStep() {
+  if (!model) return;
+  const m = model;
+  $("#facts").innerHTML = `<dt>모델</dt><dd>${modelName}</dd><dt>형식</dt><dd>${m.schema}</dd><dt>부재</dt><dd>${m.rows.length}개</dd><dt>층</dt><dd>${m.storeys.map((s) => s.name).join(" · ")}</dd>`;
+  // 층 × 공종 표
+  const order = Object.keys(TRADE_LABEL) as Trade[];
+  const count = new Map<string, number>();
+  for (const r of m.rows) { const key = `${r.storeyIndex}|${trades.get(r.expressID)}`; count.set(key, (count.get(key) ?? 0) + 1); }
+  const cols = order.filter((t) => [...count.keys()].some((key) => key.endsWith(`|${t}`)));
+  const storeyIdx = [...m.storeys.map((_, i) => i).reverse(), ...(m.rows.some((r) => r.storeyIndex < 0) ? [-1] : [])];
+  const tbl = $("#matrix");
+  tbl.innerHTML = "";
+  const head = el("tr");
+  head.append(el("th"));
+  for (const t of cols) { const th = el("th", "h", TRADE_LABEL[t].replace("골조·", "")); hoverable(th, { trade: t }); head.append(th); }
+  tbl.append(head);
+  for (const i of storeyIdx) {
+    const tr = el("tr");
+    const th = el("th", "s", i >= 0 ? m.storeys[i].name : "층 미상");
+    hoverable(th, { storey: i });
+    tr.append(th);
+    for (const t of cols) {
+      const n = count.get(`${i}|${t}`) ?? 0;
+      const td = el("td", n ? "" : "z", n ? String(n) : "·");
+      if (n) hoverable(td, { trade: t, storey: i });
+      tr.append(td);
+    }
+    tbl.append(tr);
+  }
+  const tt = $("#trade-table");
+  tt.innerHTML = "";
+  for (const r of TRADE_RULES) tt.append(el("tr", "", `<td>${r.label}</td><td>${TRADE_LABEL[r.trade]}</td>`));
+  const skipped = Object.entries(m.skipped).map(([k, v]) => `${k.replace(/^IFC/, "Ifc")} ${v}`).join(", ");
+  $("#unclassified").textContent = skipped ? `공간, 개구부, 가구처럼 짓는 순서가 없는 것은 뺀다: ${skipped}` : "없음";
+  $("#source").innerHTML = modelSource || "직접 연 파일";
+}
+function hoverable(node: HTMLElement, cell: { trade?: Trade; storey?: number }) {
+  node.classList.add("hv");
+  node.addEventListener("pointerenter", () => { hoverCell = cell; node.classList.add("on"); paint(); });
+  node.addEventListener("pointerleave", () => { hoverCell = null; node.classList.remove("on"); paint(); });
+}
+
+// ── 02 순서 ───────────────────────────────────────────────
+function renderRules() {
+  const ol = $("#rule-list");
+  ol.innerHTML = "";
+  for (const s of sched?.rulesText ?? []) ol.append(el("li", "", s));
+}
+
+// ── 03 현장 조건 ───────────────────────────────────────────
+function renderCalFacts() {
+  if (!sched) return;
+  const cal = sched.calendar;
+  const n = Math.ceil(sched.totalDays);
+  let off = 0, rain = 0;
+  for (let k = 0; k < n; k++) { const v = cal.kind(k); if (v === "off") off++; else if (v === "rain") rain++; }
+  const work = sched.tasks.reduce((a, t) => a + t.duration + t.delay, 0);
+  $("#cal-facts").innerHTML =
+    `<dt>기간</dt><dd>${ymd(cal.date(0))} ~ ${ymd(cal.date(endDay(sched.totalDays)))}</dd>` +
+    `<dt>달력일</dt><dd>${n}일 가운데 쉬는 날 ${off}일, 비 ${rain}일</dd>` +
+    `<dt>작업일</dt><dd>작업 ${sched.tasks.length}개의 공기를 더하면 ${work}일</dd>`;
+}
+
+// ── 04 지연 ───────────────────────────────────────────────
+function renderDelay() {
   if (!sched) return;
   const cal = sched.calendar;
   const slip = sched.totalDays - sched.baseTotalDays;
   const moved = sched.tasks.filter((t) => t.start - t.baseStart > 0.01).length;
-  $("#gantt-meta").textContent = `${sched.tasks.length}개 작업`;
-  $("#summary").innerHTML =
-    `<div class="s-main">${ymd(cal.date(0))} 착공 → <b>${ymd(cal.date(endDay(sched.totalDays)))}</b> 준공 · ${Math.ceil(sched.totalDays)}일</div>` +
-    (Object.keys(delays).length
-      ? `<div class="s-slip${slip > 0.01 ? " on" : ""}">${slip > 0.01 ? `준공이 ${days(slip)} 밀린다` : "준공일은 그대로다"} · 시작이 늦어진 작업 ${moved}개 <button id="clear-delays" type="button">지연 모두 지우기</button></div>`
-      : "");
-  $("#clear-delays")?.addEventListener("click", () => { delays = {}; rebuild(); });
+  const any = Object.keys(delays).length > 0;
+  $("#delay-summary").innerHTML = !any
+    ? `<p class="big muted">지연을 넣지 않았다</p><p class="note">공정표에서 작업을 누르고 지연 일수를 넣는다.</p>`
+    : `<p class="big${slip > 0.01 ? " accent" : ""}">${slip > 0.01 ? `준공이 ${days(slip)} 밀린다` : "준공일은 그대로다"}</p>` +
+      `<p class="note">${ymd(cal.date(endDay(sched.baseTotalDays)))} → ${ymd(cal.date(endDay(sched.totalDays)))} · 시작이 늦어진 작업 ${moved}개</p>`;
+  const ul = $("#delay-list");
+  ul.innerHTML = "";
+  for (const t of sched.tasks.filter((x) => x.delay > 0)) {
+    const li = el("li", "", `<span>${t.label}</span><b>+${t.delay}일</b>`);
+    const x = el("button", "", "지우기");
+    x.type = "button";
+    x.addEventListener("click", () => { delete delays[t.id]; rebuild(); });
+    li.append(x);
+    ul.append(li);
+  }
+  if (!any) ul.append(el("li", "empty", "없음"));
+  renderDetail();
 }
 
+function renderDetail() {
+  const box = $("#task-detail");
+  const t: Task | undefined = sched?.tasks.find((x) => x.id === selected);
+  if (!sched || !t) { box.innerHTML = `<p class="note">고른 작업이 없다.</p>`; return; }
+  const cal = sched.calendar;
+  const shift = t.start - t.baseStart;
+  box.innerHTML =
+    `<h4>${t.label}</h4>` +
+    `<dl class="facts">` +
+    `<dt>기간</dt><dd>${md(cal.date(startDay(t.start)))} ~ ${md(cal.date(endDay(t.end)))} · 작업일 ${t.duration + t.delay}일</dd>` +
+    `<dt>공종</dt><dd>${TRADE_LABEL[t.trade]} · ${t.outdoor ? "외부 작업" : "실내 작업"} · 부재 ${t.elements.length}개</dd>` +
+    `<dt>여유</dt><dd>${t.critical ? `<b class="accent">${t.float < 0.01 ? "없음 · 주공정" : "주공정"}</b>${t.float < 0.01 ? "" : ` · 쉬는 날에 걸려 작업일로 ${days(t.float)}의 틈이 있다`}` : `작업일로 ${days(t.float)}까지 늦어도 준공일은 그대로다`}</dd>` +
+    (shift > 0.01 ? `<dt>밀림</dt><dd>앞 작업의 지연으로 시작이 ${days(shift)} 늦어졌다</dd>` : "") +
+    `</dl>` +
+    `<label class="range delay"><span>이 작업의 지연</span><span class="v">${t.delay}일</span><input type="range" min="0" max="20" step="1" value="${t.delay}" /></label>`;
+  const inp = box.querySelector("input")!;
+  // 끄는 동안에는 이 입력 칸을 다시 만들지 않는다
+  inp.addEventListener("input", () => {
+    const v = Number(inp.value);
+    if (v > 0) delays[t.id] = v; else delete delays[t.id];
+    box.querySelector(".v")!.textContent = `${v}일`;
+    sched = buildSchedule(model!.rows, model!.storeys, params, site, delays);
+    renderKpi(); renderGantt(); renderCalFacts(); update();
+  });
+  inp.addEventListener("change", () => rebuild());
+}
+
+// ── 05 재생 ───────────────────────────────────────────────
+function renderStoreyBars() {
+  if (!model) return;
+  const box = $("#storey-bars");
+  box.innerHTML = "";
+  const idx = [...model.storeys.map((_, i) => i).reverse(), ...(model.rows.some((r) => r.storeyIndex < 0) ? [-1] : [])];
+  for (const i of idx) {
+    const row = el("div", "sb", `<span>${i >= 0 ? model.storeys[i].name : "층 미상"}</span><div class="bar"><i></i></div><b></b>`);
+    row.dataset.storey = String(i);
+    box.append(row);
+  }
+  const all = el("div", "sb total", `<span>전체</span><div class="bar"><i></i></div><b></b>`);
+  all.dataset.storey = "all";
+  box.append(all);
+  updateStoreyBars();
+}
+function updateStoreyBars() {
+  if (!model || !sched) return;
+  const done = new Map<string, number>(), total = new Map<string, number>();
+  const add = (m: Map<string, number>, k: string, v: number) => m.set(k, (m.get(k) ?? 0) + v);
+  for (const r of model.rows) {
+    const es = sched.byElement.get(r.expressID);
+    const f = !es ? 1 : day >= es.end ? 1 : day <= es.start ? 0 : (day - es.start) / (es.end - es.start);
+    for (const k of [String(r.storeyIndex), "all"]) { add(total, k, 1); add(done, k, f); }
+  }
+  document.querySelectorAll<HTMLElement>(".sb").forEach((row) => {
+    const k = row.dataset.storey!;
+    const p = (done.get(k) ?? 0) / Math.max(1, total.get(k) ?? 0);
+    (row.querySelector("i") as HTMLElement).style.width = `${p * 100}%`;
+    row.querySelector("b")!.textContent = `${Math.round(p * 100)}%`;
+  });
+}
+
+// ── 공정표 ────────────────────────────────────────────────
 function renderGantt() {
   const g = $("#gantt");
   g.innerHTML = "";
   if (!sched) return;
-  const span = Math.max(sched.totalDays, sched.baseTotalDays);
+  const cal = sched.calendar;
+  const span = sched.totalDays;
   const pc = (x: number) => `${(x / span) * 100}%`;
-  dayInput.max = String(Math.ceil(sched.totalDays));
   for (const t of sched.tasks) {
-    const label = document.createElement("div");
-    label.className = "g-label g-row";
-    label.innerHTML = `${t.label}<small>${t.elements.length}</small>`;
-    const track = document.createElement("div");
-    track.className = "g-track g-row";
-    const title = `${t.label} · ${md(sched.calendar.date(startDay(t.start)))}~${md(sched.calendar.date(endDay(t.end)))} · ${t.critical ? "주공정" : "여유 " + days(t.float)} · 요소 ${t.elements.length}`;
+    const label = el("div", "g-label g-row", `${t.label}<small>${t.elements.length}</small>`);
+    const track = el("div", "g-track g-row");
+    const title = `${t.label} · ${md(cal.date(startDay(t.start)))}~${md(cal.date(endDay(t.end)))} · ${t.critical ? "주공정" : "여유 " + days(t.float)} · 부재 ${t.elements.length}`;
     label.title = title; track.title = title;
     if (t.start - t.baseStart > 0.01 || t.end - t.baseEnd > 0.01) {
-      const base = document.createElement("div");
-      base.className = "g-base";
+      const base = el("div", "g-base");
       base.style.left = pc(t.baseStart);
       base.style.width = `max(2px, ${pc(t.baseEnd - t.baseStart)})`;
       track.append(base);
     }
     if (!t.critical) {
-      const fl = document.createElement("div");
-      fl.className = "g-float";
+      const fl = el("div", "g-float");
       fl.style.left = pc(t.end);
-      fl.style.width = pc(t.lateStart - t.start);
+      fl.style.width = pc(Math.max(0, t.lateEnd - t.end));
       track.append(fl);
     }
-    const bar = document.createElement("div");
-    bar.className = "g-bar" + (t.critical ? " crit" : "");
+    if (t.curing > 0) {
+      const cu = el("div", "g-cure");
+      cu.style.left = pc(t.end);
+      cu.style.width = pc(Math.min(t.curing, span - t.end));
+      track.append(cu);
+    }
+    const bar = el("div", "g-bar" + (t.critical ? " crit" : ""));
     bar.dataset.task = t.id;
     bar.style.left = pc(t.start);
     bar.style.width = `max(2px, ${pc(t.end - t.start)})`;
     if (t.delay > 0) {
-      const dl = document.createElement("i");
-      dl.className = "g-delay";
+      const dl = el("i", "g-delay");
       dl.style.width = `${(t.delay / (t.duration + t.delay)) * 100}%`;
       bar.append(dl);
     }
-    const now = document.createElement("div");
-    now.className = "g-now";
-    track.append(bar, now);
-    for (const el of [label, track]) {
-      el.classList.toggle("sel", t.id === selected);
-      el.addEventListener("pointerenter", () => { hoverTask = t.id; label.classList.add("hover"); track.classList.add("hover"); update(); });
-      el.addEventListener("pointerleave", () => { hoverTask = null; label.classList.remove("hover"); track.classList.remove("hover"); update(); });
-      el.addEventListener("click", () => {
-        selected = t.id; day = t.start; playing = false; playBtn.textContent = "▶";
+    track.append(bar);
+    for (const node of [label, track]) {
+      node.classList.toggle("sel", t.id === selected);
+      node.addEventListener("pointerenter", () => { hoverTask = t.id; label.classList.add("hover"); track.classList.add("hover"); paint(); });
+      node.addEventListener("pointerleave", () => { hoverTask = null; label.classList.remove("hover"); track.classList.remove("hover"); paint(); });
+      node.addEventListener("click", () => {
+        selected = t.id; day = t.start; setPlaying(false);
         document.querySelectorAll(".g-row").forEach((r) => r.classList.remove("sel"));
         label.classList.add("sel"); track.classList.add("sel");
         renderDetail(); update();
@@ -163,58 +364,45 @@ function renderGantt() {
     }
     g.append(label, track);
   }
-  // 현재 시각 선의 기준 폭을 공정표 폭에 맞춘다
-  document.querySelectorAll<HTMLElement>(".g-now").forEach((el) => { el.style.left = `${(day / span) * 100}%`; });
-}
-
-function renderDetail() {
-  const box = $("#task-detail");
-  const t: Task | undefined = sched?.tasks.find((x) => x.id === selected);
-  if (!sched || !t) { box.innerHTML = `<p class="note">작업을 누르면 여유와 지연을 볼 수 있다.</p>`; return; }
-  const cal = sched.calendar;
-  const shift = t.start - t.baseStart;
-  box.innerHTML =
-    `<h3>${t.label}</h3>` +
-    `<dl>` +
-    `<dt>기간</dt><dd>${md(cal.date(startDay(t.start)))} ~ ${md(cal.date(endDay(t.end)))} · 작업일 ${t.duration + t.delay}일</dd>` +
-    `<dt>공종</dt><dd>${TRADE_LABEL[t.trade]} · ${t.outdoor ? "외부 작업" : "실내 작업"}</dd>` +
-    `<dt>여유</dt><dd>${t.critical ? `<b class="crit">없음 · 주공정</b>` : `작업일로 ${days(t.float)}까지 늦어도 준공일은 그대로다`}</dd>` +
-    (shift > 0.01 ? `<dt>밀림</dt><dd>앞 작업의 지연으로 시작이 ${days(shift)} 늦어졌다</dd>` : "") +
-    `</dl>` +
-    `<label class="delay"><span>이 작업의 지연</span><span class="v">${t.delay}일</span><input type="range" min="0" max="20" step="1" value="${t.delay}" /></label>`;
-  const inp = box.querySelector("input")!;
-  // 끄는 동안에는 입력 칸을 다시 만들지 않는다
-  inp.addEventListener("input", () => {
-    const v = Number(inp.value);
-    if (v > 0) delays[t.id] = v; else delete delays[t.id];
-    box.querySelector(".v")!.textContent = `${v}일`;
-    sched = buildSchedule(model!.rows, model!.storeys, params, site, delays);
-    renderSummary(); renderGantt(); update();
-  });
-  inp.addEventListener("change", () => { renderDetail(); });
-}
-
-function renderRuleTexts() {
-  const ul = $("#rule-list");
-  ul.innerHTML = "";
-  for (const s of sched?.rulesText ?? []) { const li = document.createElement("li"); li.textContent = s; ul.appendChild(li); }
-  const un = $("#unclassified");
-  if (sched && sched.unclassified.length) {
-    const byCls = new Map<string, number>();
-    for (const r of sched.unclassified) byCls.set(r.ifcClass, (byCls.get(r.ifcClass) ?? 0) + 1);
-    un.textContent = [...byCls].map(([k, v]) => `${k} ${v}`).join(", ") + " → '기타'로 배정";
-  } else un.textContent = "없음";
-  if (model && Object.keys(model.skipped).length) {
-    un.textContent += `\n제외: ` + Object.entries(model.skipped).map(([k, v]) => `${k} ${v}`).join(", ");
+  // 쉬는 날
+  const shade = $("#shade");
+  shade.innerHTML = "";
+  const n = Math.ceil(span);
+  for (let k = 0; k < n; k++) {
+    const v = cal.kind(k);
+    if (v === "work") continue;
+    const s = el("i", v);
+    s.style.left = pc(k);
+    s.style.width = pc(Math.min(1, span - k));
+    shade.append(s);
+  }
+  // 날짜 눈금
+  const ticks = $("#axis-ticks");
+  ticks.innerHTML = "";
+  let lastLabel = -99;
+  for (let k = 0; k <= n; k++) {
+    const d = cal.date(k);
+    const first = d.getUTCDate() === 1;
+    const monday = d.getUTCDay() === 1;
+    if (k !== 0 && !first && !monday) continue;
+    const tk = el("i", first || k === 0 ? "major" : "");
+    tk.style.left = pc(Math.min(k, span));
+    const want = k === 0 ? md(d) : first ? `${d.getUTCMonth() + 1}월` : n <= 120 ? md(d) : "";
+    if (want && (k - lastLabel) / n > 0.045) { tk.textContent = want; lastLabel = k; }
+    ticks.append(tk);
   }
 }
 
-// 조정 칸은 한 번만 만든다 (값이 바뀔 때 다시 만들면 끌던 손잡이가 끊긴다)
+// ── 조정 칸: 한 번만 만든다 (값이 바뀔 때 다시 만들면 끌던 손잡이가 끊긴다) ──
 function initControls() {
+  const sel = $<HTMLSelectElement>("#model-select");
+  MODELS.forEach((m, i) => { const o = el("option", "", m.name); o.value = String(i); sel.append(o); });
+  sel.addEventListener("change", () => openEntry(MODELS[Number(sel.value)]));
+
   const s = $("#site");
   s.innerHTML =
     `<label><span>착공일</span><input id="start-date" type="date" value="${site.startDate}" /></label>` +
-    `<label><span>작업하는 요일</span><select id="workweek"><option value="5">주 5일 (토·일 휴무)</option><option value="6" selected>주 6일 (일요일 휴무)</option><option value="7">쉬는 날 없음</option></select></label>` +
+    `<label><span>일하는 요일</span><select id="workweek"><option value="5">주 5일 (토·일 쉼)</option><option value="6" selected>주 6일 (일요일 쉼)</option><option value="7">쉬는 날 없음</option></select></label>` +
     `<label class="range"><span>비로 쉬는 날 (한 달)</span><span class="v">${site.rainDays}일</span><input id="rain" type="range" min="0" max="12" step="1" value="${site.rainDays}" /></label>`;
   $<HTMLInputElement>("#start-date").addEventListener("change", (e) => {
     const v = (e.target as HTMLInputElement).value;
@@ -224,58 +412,110 @@ function initControls() {
   const rain = $<HTMLInputElement>("#rain");
   rain.addEventListener("input", () => { site = { ...site, rainDays: Number(rain.value) }; rain.parentElement!.querySelector(".v")!.textContent = `${rain.value}일`; rebuild(); });
 
-  const p = $("#params");
-  for (const m of PARAM_META) {
-    const l = document.createElement("label");
-    l.className = "range";
-    l.innerHTML = `<span>${m.label}</span><span class="v">${params[m.key]}${m.unit}</span>`;
-    const inp = document.createElement("input");
+  const slider = (m: (typeof PARAM_META)[number]) => {
+    const l = el("label", "range", `<span>${m.label}</span><span class="v">${params[m.key]}${m.unit}</span>`);
+    const inp = el("input");
     inp.type = "range"; inp.min = String(m.min); inp.max = String(m.max); inp.step = String(m.step); inp.value = String(params[m.key]);
-    inp.addEventListener("input", () => { params = { ...params, [m.key]: Number(inp.value) }; (l.querySelector(".v") as HTMLElement).textContent = `${inp.value}${m.unit}`; rebuild(); });
-    l.appendChild(inp);
-    p.appendChild(l);
-  }
-  const tt = $("#trade-table");
-  for (const r of TRADE_RULES) {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${r.label}</td><td>${TRADE_LABEL[r.trade]}</td>`;
-    tt.appendChild(tr);
-  }
+    inp.addEventListener("input", () => { params = { ...params, [m.key]: Number(inp.value) }; l.querySelector(".v")!.textContent = `${inp.value}${m.unit}`; rebuild(); });
+    l.append(inp);
+    return l;
+  };
+  // 양생은 현장 조건(03), 나머지 공기와 외피 착수 규칙은 순서(02)에 둔다
+  for (const m of PARAM_META) (m.key === "curingDays" ? s : $("#params")).append(slider(m));
 }
 
-// 이벤트
-dayInput.addEventListener("input", () => { day = Number(dayInput.value); playing = false; playBtn.textContent = "▶"; update(); });
+// ── 단계 전환 ─────────────────────────────────────────────
+function setStep(n: number) {
+  step = Math.max(1, Math.min(STEPS.length, n));
+  document.body.dataset.step = String(step);
+  document.querySelectorAll<HTMLElement>("#steps button").forEach((b) => b.classList.toggle("on", Number(b.dataset.step) === step));
+  document.querySelectorAll<HTMLElement>(".step").forEach((sec) => { sec.hidden = Number(sec.dataset.step) !== step; });
+  $("#s-no").textContent = `${String(step).padStart(2, "0")} / ${String(STEPS.length).padStart(2, "0")}`;
+  $("#s-title").textContent = STEPS[step - 1].title;
+  $("#s-lead").textContent = STEPS[step - 1].lead;
+  $<HTMLButtonElement>("#prev-step").disabled = step === 1;
+  const next = $<HTMLButtonElement>("#next-step");
+  next.textContent = step === STEPS.length ? "처음으로 ↺" : `${String(step + 1).padStart(2, "0")} ${["", "순서", "현장 조건", "지연", "재생"][step]} →`;
+  if (step === 1) setPlaying(false);
+  hoverCell = null; hoverTask = null;
+  $("#panel").scrollTop = 0;
+  if (location.hash !== `#${step}`) history.replaceState(null, "", `#${step}`);
+  renderKpi();
+  update();
+}
+function setPlaying(v: boolean) {
+  playing = v;
+  playBtn.textContent = playing ? "❚❚" : "▶";
+  lastT = performance.now();
+}
+
+// ── 이벤트 ───────────────────────────────────────────────
+document.querySelectorAll<HTMLElement>("#steps button").forEach((b) => b.addEventListener("click", () => setStep(Number(b.dataset.step))));
+$("#prev-step").addEventListener("click", () => setStep(step - 1));
+$("#next-step").addEventListener("click", () => setStep(step === STEPS.length ? 1 : step + 1));
 playBtn.addEventListener("click", () => {
   if (!sched) return;
   if (day >= sched.totalDays) day = 0;
-  playing = !playing;
-  playBtn.textContent = playing ? "❚❚" : "▶";
-  lastT = performance.now();
+  setPlaying(!playing);
 });
 ghostChk.addEventListener("change", update);
-$("#model-select").addEventListener("change", (e) => openUrl((e.target as HTMLSelectElement).value));
+$("#reset-view").addEventListener("click", () => viewer.resetView());
 $<HTMLInputElement>("#file-input").addEventListener("change", async (e) => {
   const f = (e.target as HTMLInputElement).files?.[0];
   if (!f) return;
-  if (f.size > 100 * 1024 * 1024) { setStatus("100MB 이하 파일만 엽니다."); return; }
-  await openBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+  if (f.size > 100 * 1024 * 1024) { setStatus("100MB 이하 파일만 연다."); return; }
+  await openBytes(new Uint8Array(await f.arrayBuffer()), f.name, "");
 });
+
+// 날짜 눈금을 끌어 시각을 옮긴다
+const axis = $("#axis");
+const scrub = (e: PointerEvent) => {
+  if (!sched) return;
+  const r = $("#axis-ticks").getBoundingClientRect();
+  day = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * sched.totalDays;
+  setPlaying(false);
+  update();
+};
+axis.addEventListener("pointerdown", (e) => { axis.setPointerCapture(e.pointerId); scrub(e); });
+axis.addEventListener("pointermove", (e) => { if (axis.hasPointerCapture(e.pointerId)) scrub(e); });
+
+document.addEventListener("keydown", (e) => {
+  if (!sched || step === 1 || (e.target as HTMLElement).closest("input, select, textarea, button")) return;
+  if (e.key === " ") { e.preventDefault(); playBtn.click(); }
+  else if (e.key === "ArrowRight") { day = Math.min(sched.totalDays, Math.floor(day) + 1); setPlaying(false); update(); }
+  else if (e.key === "ArrowLeft") { day = Math.max(0, Math.ceil(day) - 1); setPlaying(false); update(); }
+});
+
 viewer.onHover = (id) => {
   const info = $("#hover-info");
   if (id == null || !model || !sched) { info.textContent = ""; return; }
-  const r = rowById().get(id);
-  const es = sched.byElement.get(id);
+  const r = model.rows.find((x) => x.expressID === id);
   if (!r) { info.textContent = ""; return; }
+  const es = sched.byElement.get(id);
   const t = es ? sched.tasks.find((x) => x.id === es.task) : null;
   const cal = sched.calendar;
-  info.textContent = `${r.ifcClass}${r.predefinedType ? " · " + r.predefinedType : ""}\n${r.name ?? ""}\n${r.storeyName}${t ? `\n${t.label} · ${md(cal.date(startDay(es!.start)))}~${md(cal.date(endDay(es!.end)))}${t.critical ? " · 주공정" : ""}` : ""}`;
+  const cls = r.ifcClass.replace(/^IFC/, "Ifc");
+  info.textContent = `${r.name || cls}\n${cls} · ${r.storeyName} · ${TRADE_LABEL[trades.get(id)!]}` +
+    (t && step > 1 ? `\n${t.label} · ${md(cal.date(startDay(es!.start)))}~${md(cal.date(endDay(es!.end)))}${t.critical ? " · 주공정" : ""}` : "");
 };
+
+// 내보내기
+const download = (href: string, name: string) => { const a = el("a"); a.href = href; a.download = name; a.click(); };
+$("#save-png").addEventListener("click", () => download(viewer.snapshot(), `sequence_${iso(sched!.calendar.date(startDay(Math.min(day, sched!.totalDays - 1e-6))))}.png`));
+$("#save-csv").addEventListener("click", () => {
+  if (!sched) return;
+  const cal = sched.calendar;
+  const head = ["작업", "공종", "시작", "종료", "작업일", "지연(작업일)", "여유(작업일)", "주공정", "부재 수"];
+  const lines = sched.tasks.map((t) => [t.label, TRADE_LABEL[t.trade], iso(cal.date(startDay(t.start))), iso(cal.date(endDay(t.end))), t.duration + t.delay, t.delay, Math.round(t.float * 10) / 10, t.critical ? "예" : "", t.elements.length]);
+  const csv = [head, ...lines].map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  download(URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" })), "schedule.csv");
+});
 
 function loop(now: number) {
   if (playing && sched) {
     const dt = (now - lastT) / 1000;
     day = Math.min(sched.totalDays, day + dt * Number(speedSel.value));
-    if (day >= sched.totalDays) { playing = false; playBtn.textContent = "▶"; }
+    if (day >= sched.totalDays) setPlaying(false);
     update();
   }
   lastT = now;
@@ -283,5 +523,17 @@ function loop(now: number) {
 }
 requestAnimationFrame(loop);
 
+// 그림을 뽑거나 확인할 때 쓰는 손잡이
+(window as any).sim = {
+  setStep, setDay: (d: number) => { day = Math.max(0, Math.min(sched?.totalDays ?? 0, d)); setPlaying(false); update(); },
+  select: (id: string) => { selected = id; renderDetail(); renderGantt(); update(); },
+  setDelay: (id: string, v: number) => { if (v > 0) delays[id] = v; else delete delays[id]; rebuild(); },
+  setSite: (s: Partial<Site>) => { site = { ...site, ...s }; rebuild(); },
+  hover: (c: typeof hoverCell) => { hoverCell = c; paint(); },
+  get state() { return { step, day, total: sched?.totalDays, base: sched?.baseTotalDays, tasks: sched?.tasks.map((t) => ({ id: t.id, label: t.label, start: t.start, end: t.end, float: t.float, critical: t.critical, n: t.elements.length })) }; },
+  viewer,
+};
+
 initControls();
-openUrl($<HTMLSelectElement>("#model-select").value);
+setStep(Number(location.hash.slice(1)) || 1);
+openEntry(MODELS[0]);
