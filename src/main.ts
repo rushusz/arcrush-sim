@@ -1,5 +1,5 @@
 import { loadIfc, type LoadedModel } from "./ifc";
-import { buildSchedule, classify, DEFAULT_PARAMS, PARAM_META, TRADE_LABEL, TRADE_RULES, type Params, type Schedule, type Site, type Task, type Trade } from "./schedule";
+import { buildSchedule, classify, finishSpread, DEFAULT_PARAMS, PARAM_META, TRADE_LABEL, TRADE_RULES, type Params, type Schedule, type Site, type Task, type Trade } from "./schedule";
 import { Viewer, type ElementState } from "./viewer";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -35,6 +35,7 @@ let sched: Schedule | null = null;
 let params: Params = { ...DEFAULT_PARAMS };
 let site: Site = { startDate: today(), workweek: 6, rainDays: 0 };
 let delays: Record<string, number> = {};
+let spread = 0;            // 공기가 달라지는 폭 (0~0.4)
 let selected: string | null = null;
 let step = 1;
 let day = 0;
@@ -93,6 +94,7 @@ function rebuild() {
   renderGantt();
   renderRules();
   renderCalFacts();
+  renderSpread();
   renderDelay();
   renderStoreyBars();
   update();
@@ -268,6 +270,33 @@ function renderCalFacts() {
     `<dt>기간</dt><dd>${ymd(cal.date(0))} ~ ${ymd(cal.date(endDay(sched.totalDays)))}</dd>` +
     `<dt>달력일</dt><dd>${n}일 가운데 쉬는 날 ${off}일, 비 ${rain}일</dd>` +
     `<dt>작업일</dt><dd>작업 ${sched.tasks.length}개의 공기를 더하면 ${work}일</dd>`;
+}
+
+/** 공기의 폭을 넣었을 때 준공일이 떨어지는 범위 */
+function renderSpread() {
+  const box = $("#spread");
+  if (!model || !sched) return;
+  if (spread <= 0) { box.innerHTML = `<p class="note">공기는 계획대로 되지 않는다. 폭을 넣으면 준공일이 움직이는 범위를 본다.</p>`; return; }
+  const cal = sched.calendar;
+  const RUNS = 400;
+  const totals = finishSpread(model.rows, model.storeys, params, site, delays, spread, RUNS);
+  const q = (f: number) => totals[Math.min(RUNS - 1, Math.floor(f * RUNS))];
+  const within = totals.filter((t) => t <= sched!.totalDays + 1e-6).length / RUNS;
+  const d0 = endDay(totals[0]), d1 = endDay(totals[RUNS - 1]);
+  const bins = new Array(d1 - d0 + 1).fill(0);
+  for (const t of totals) bins[endDay(t) - d0]++;
+  const peak = Math.max(...bins), W = 352, H = 64, bw = W / bins.length, plan = endDay(sched.totalDays) - d0;
+  const bars = bins.map((c, i) => `<rect class="${i === plan ? "plan" : ""}" x="${i * bw + 0.5}" y="${H - (c / peak) * H}" width="${Math.max(1, bw - 1)}" height="${(c / peak) * H}"/>`).join("");
+  box.innerHTML =
+    `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="준공일의 분포">${bars}</svg>` +
+    `<div class="axis2"><span>${md(cal.date(d0))}</span><span>${md(cal.date(d1))}</span></div>` +
+    `<dl class="facts">` +
+    `<dt>이르면</dt><dd>${ymd(cal.date(endDay(q(0.1))))} <small>열 번 가운데 한 번</small></dd>` +
+    `<dt>가운데</dt><dd>${ymd(cal.date(endDay(q(0.5))))}</dd>` +
+    `<dt>늦으면</dt><dd><b class="accent">${ymd(cal.date(endDay(q(0.9))))}</b> <small>열 번 가운데 한 번</small></dd>` +
+    `<dt>계획</dt><dd>${ymd(cal.date(endDay(sched.totalDays)))} 안에 끝나는 경우 ${Math.round(within * 100)}%</dd>` +
+    `</dl>` +
+    `<p class="note">작업마다 공기를 ±${Math.round(spread * 100)}% 안에서 고르게 흔들어 ${RUNS}번 계산했다. 주황 막대가 계획 준공일이다. 실제 공기의 분포를 아는 것이 아니라, 넣은 폭만큼 흔들면 준공일이 얼마나 움직이는지를 본다.</p>`;
 }
 
 // ── 04 지연 ───────────────────────────────────────────────
@@ -465,6 +494,12 @@ function initControls() {
     l.append(inp);
     return l;
   };
+  const sp = el("label", "range", `<span>공기가 달라지는 폭</span><span class="v">±0%</span>`);
+  const spInp = el("input");
+  spInp.type = "range"; spInp.min = "0"; spInp.max = "40"; spInp.step = "5"; spInp.value = "0"; spInp.id = "spread-input";
+  spInp.addEventListener("input", () => { spread = Number(spInp.value) / 100; sp.querySelector(".v")!.textContent = `±${spInp.value}%`; renderSpread(); });
+  sp.append(spInp);
+  $("#spread-ctl").append(sp);
   // 양생은 현장 조건(03), 나머지 공기와 외피 착수 규칙은 순서(02)에 둔다
   for (const m of PARAM_META) (m.key === "curingDays" ? s : $("#params")).append(slider(m));
 }
@@ -573,7 +608,17 @@ requestAnimationFrame(loop);
   setStep, setDay: (d: number) => { day = Math.max(0, Math.min(sched?.totalDays ?? 0, d)); setPlaying(false); update(); },
   select: (id: string) => { selected = id; renderDetail(); renderGantt(); update(); },
   setDelay: (id: string, v: number) => { if (v > 0) delays[id] = v; else delete delays[id]; rebuild(); },
-  setSite: (s: Partial<Site>) => { site = { ...site, ...s }; rebuild(); },
+  setSite: (s: Partial<Site>) => {
+    site = { ...site, ...s };
+    // 조정 칸도 같은 값을 보여 준다
+    $<HTMLInputElement>("#start-date").value = site.startDate;
+    $<HTMLSelectElement>("#workweek").value = String(site.workweek);
+    const rain = $<HTMLInputElement>("#rain");
+    rain.value = String(site.rainDays);
+    rain.parentElement!.querySelector(".v")!.textContent = `${site.rainDays}일`;
+    rebuild();
+  },
+  setSpread: (v: number) => { spread = v; const i = $<HTMLInputElement>("#spread-input"); i.value = String(v * 100); i.parentElement!.querySelector(".v")!.textContent = `±${Math.round(v * 100)}%`; renderSpread(); },
   hover: (c: typeof hoverCell) => { hoverCell = c; paint(); },
   get state() { return { step, day, total: sched?.totalDays, base: sched?.baseTotalDays, tasks: sched?.tasks.map((t) => ({ id: t.id, label: t.label, start: t.start, end: t.end, float: t.float, critical: t.critical, n: t.elements.length })) }; },
   viewer,

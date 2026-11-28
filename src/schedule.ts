@@ -194,8 +194,8 @@ export function classify(rows: ElementRow[], storeys: Storey[]): Map<number, Tra
 interface Times { es: Map<string, number>; ef: Map<string, number>; ls: Map<string, number>; lf: Map<string, number>; total: number }
 
 /** 전진 계산으로 가장 이른 시작·종료를, 후진 계산으로 가장 늦은 시작을 구한다. */
-function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Record<string, number>): Times {
-  const dur = (t: Task) => t.duration + Math.max(0, delays[t.id] ?? 0);
+function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Record<string, number>, scale?: Map<string, number>): Times {
+  const dur = (t: Task) => t.duration * (scale?.get(t.id) ?? 1) + Math.max(0, delays[t.id] ?? 0);
   const es = new Map<string, number>(), ef = new Map<string, number>(), ls = new Map<string, number>(), lf = new Map<string, number>();
   for (const t of order) {
     let s = 0;
@@ -216,7 +216,10 @@ function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Re
   return { es, ef, ls, lf, total };
 }
 
-export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, site: Site, delays: Record<string, number> = {}): Schedule {
+interface Graph { order: Task[]; tasks: Map<string, Task>; unclassified: ElementRow[] }
+
+/** 모델과 규칙에서 작업과 선후 관계를 만든다 (시각은 아직 없다) */
+function buildGraph(rows: ElementRow[], storeys: Storey[], p: Params): Graph {
   const trades = classify(rows, storeys);
   const n = storeys.length;
   const tasks = new Map<string, Task>();
@@ -292,6 +295,32 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, 
     }
   }
 
+  return { order, tasks, unclassified };
+}
+
+/**
+ * 공기의 폭: 작업마다 공기를 ±spread 안에서 고르게 흔들어 준공 시각을 여러 번 계산한다.
+ * 실제 공기의 분포를 아는 것이 아니라, 넣은 폭만큼 흔들었을 때 준공일이 얼마나 움직이는지를 본다.
+ * 같은 입력이면 같은 결과가 나오도록 난수의 씨앗을 고정한다. 결과는 오름차순.
+ */
+export function finishSpread(rows: ElementRow[], storeys: Storey[], p: Params, site: Site, delays: Record<string, number>, spread: number, runs = 400): number[] {
+  const { order, tasks } = buildGraph(rows, storeys, p);
+  const cal = new Calendar(site);
+  let a = 0x9e3779b9;
+  const rnd = () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const out: number[] = [];
+  const scale = new Map<string, number>();
+  for (let i = 0; i < runs; i++) {
+    for (const t of order) scale.set(t.id, 1 + spread * (rnd() * 2 - 1));
+    out.push(solve(order, tasks, cal, delays, scale).total);
+  }
+  return out.sort((x, y) => x - y);
+}
+
+export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, site: Site, delays: Record<string, number> = {}): Schedule {
+  const { order, tasks, unclassified } = buildGraph(rows, storeys, p);
+  const n = storeys.length;
+  void n;
   // 기준 공정(지연 없음)과 현재 공정(지연 반영)
   const cal = new Calendar(site);
   const base = solve(order, tasks, cal, {});

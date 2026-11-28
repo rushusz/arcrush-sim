@@ -1,6 +1,6 @@
 // 일정 엔진 검산. 손으로 계산한 값과 비교한다. 실행: npm run check
 import assert from "node:assert/strict";
-import { buildSchedule, DEFAULT_PARAMS, type Site } from "../src/schedule.ts";
+import { buildSchedule, finishSpread, DEFAULT_PARAMS, type Site } from "../src/schedule.ts";
 
 const storeys = [0, 1, 2].map((i) => ({ expressID: 900 + i, name: `L${i}`, elevation: i * 3 }));
 let id = 1;
@@ -75,5 +75,15 @@ for (const workweek of [5, 6, 7] as const) for (const rainDays of [0, 4, 9]) for
   const t = Object.fromEntries(s.tasks.map((x) => [x.id, x]));
   assert.ok(t.H2 && t.V2 && !t.ROOF, "옥상 바닥은 수평재, 지붕 작업은 없다");
   assert.ok(t.V1.end <= t.H2.start && t.H2.end <= t.V2.start, "아래층 벽 → 옥상 바닥 → 옥상 벽");
+}
+// 8. 공기의 폭: 폭이 0이면 모두 기준과 같고, 폭이 있으면 기준이 그 범위 안에 든다. 같은 입력이면 같은 결과
+{
+  const zero = finishSpread(rows as any, storeys, P0, everyDay, {}, 0, 50);
+  assert.ok(zero.every((x) => Math.abs(x - 36) < 1e-6), "폭 0");
+  const a = finishSpread(rows as any, storeys, P0, everyDay, {}, 0.3, 300);
+  const b = finishSpread(rows as any, storeys, P0, everyDay, {}, 0.3, 300);
+  assert.deepEqual(a, b, "같은 입력이면 같은 결과");
+  assert.ok(a[0] < 36 && a[a.length - 1] > 36, "기준이 범위 안에 든다");
+  assert.ok(a[0] >= 36 * 0.7 - 1e-6 && a[a.length - 1] <= 36 * 1.3 + 1e-6, "넣은 폭을 넘지 않는다");
 }
 console.log("일정 엔진 검산 통과");

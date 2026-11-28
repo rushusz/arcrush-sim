@@ -131,6 +131,13 @@ label.delay { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; ali
 #graph g.n.crit rect { stroke: var(--accent); stroke-width: 1.5; }
 #graph g.n:hover rect, #graph g.n.sel rect { fill: #fff3e9; }
 
+#spread svg { display: block; margin-top: 12px; border-bottom: 1px solid var(--fg); }
+#spread rect { fill: var(--bar); }
+#spread rect.plan { fill: var(--accent); }
+#spread .axis2 { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+#spread .facts { margin-top: 12px; }
+#spread small { color: var(--muted); }
+
 /* 오른쪽: 3D와 공정표 */
 #stage { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0; background: var(--stage); }
 #viewport { position: relative; min-height: 0; }
