@@ -8,6 +8,8 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", html = "") 
 // ── 모델 목록 ─────────────────────────────────────────────
 interface ModelEntry { url: string; name: string; source: string }
 const MODELS: ModelEntry[] = [
+  { url: "/models/villa-savoye.ifc", name: "빌라 사보아 (단순화 모델)",
+    source: "르 코르뷔지에, 빌라 사보아(1931, 푸아시). 기둥 간격 4.75m와 25개 기둥, 전체 크기 약 21.5 × 19m를 근거로 이 도구에서 직접 만든 단순화 모델이다. 높이와 벽의 자리는 근삿값이며 실측 도면이 아니다." },
   { url: "/models/duplex.ifc", name: "Duplex Apartment",
     source: `BSI (2020) “Duplex Apartment Test Files,” buildingSMART International. CC BY 4.0. <a href="https://github.com/buildingsmart-community/Community-Sample-Test-Files" target="_blank" rel="noopener">저장소</a>` },
   { url: "/models/fzk-haus.ifc", name: "FZK-Haus", source: "AC20-FZK-Haus, Karlsruhe Institute of Technology (KIT)" },
@@ -63,7 +65,10 @@ async function openBytes(bytes: Uint8Array, name: string, source: string) {
     const m = await loadIfc(bytes, setStatus);
     model = m; modelName = name; modelSource = source;
     trades = classify(m.rows, m.storeys);
-    viewer.setModel(m);
+    // 땅은 기초의 윗면에 둔다. 기초가 없으면 모델의 가장 낮은 곳
+    const tops = m.rows.filter((r) => trades.get(r.expressID) === "foundation" && r.yMax != null).map((r) => r.yMax!);
+    const gy = tops.length ? Math.min(Math.max(...tops), m.bbox.min.y + (m.bbox.max.y - m.bbox.min.y) * 0.3) : undefined;
+    viewer.setModel(m, gy);
     delays = {}; selected = null; day = 0; setPlaying(false);
     renderModelStep();
     rebuild();
@@ -176,7 +181,7 @@ function renderModelStep() {
   tbl.innerHTML = "";
   const head = el("tr");
   head.append(el("th"));
-  for (const t of cols) { const th = el("th", "h", TRADE_LABEL[t].replace("골조·", "")); hoverable(th, { trade: t }); head.append(th); }
+  for (const t of cols) { const th = el("th", "h", TRADE_LABEL[t].replace("골조·", "").replace("·경사로", "").replace("·창호", "")); hoverable(th, { trade: t }); head.append(th); }
   tbl.append(head);
   for (const i of storeyIdx) {
     const tr = el("tr");

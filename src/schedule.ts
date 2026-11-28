@@ -9,7 +9,7 @@ export const TRADE_LABEL: Record<Trade, string> = {
   foundation: "기초",
   vertical: "골조·수직재",
   horizontal: "골조·수평재",
-  stair: "계단",
+  stair: "계단·경사로",
   roof: "지붕",
   envelope: "외피·창호",
   finish: "마감",
@@ -232,7 +232,7 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, 
     const below = i === 0 ? "FDN" : `V${i - 1}`;
     mk(`H${i}`, `${sName(i)} 수평재`, "horizontal", i, p.slabDays, [below], p.curingDays);
     mk(`V${i}`, `${sName(i)} 수직재`, "vertical", i, p.wallDays, [`H${i}`]);
-    mk(`S${i}`, `${sName(i)} 계단`, "stair", i, Math.max(1, Math.round(p.wallDays / 2)), [`V${i}`]);
+    mk(`S${i}`, `${sName(i)} 계단·경사로`, "stair", i, Math.max(1, Math.round(p.wallDays / 2)), [`V${i}`]);
   }
   mk("ROOF", "지붕", "roof", n - 1, p.roofDays, [n > 0 ? `V${n - 1}` : "FDN"]);
   for (let i = 0; i < n; i++) {

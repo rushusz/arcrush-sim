@@ -22,6 +22,7 @@ export class Viewer {
   private edges: THREE.LineSegments[] = [];
   private sun: THREE.DirectionalLight;
   private ground: THREE.Mesh;
+  private soil: THREE.Mesh;
   private grid: THREE.GridHelper;
   onHover: ((expressID: number | null) => void) | null = null;
   showGhost = true;
@@ -56,8 +57,13 @@ export class Viewer {
     this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.16 }));
     this.ground.rotation.x = -Math.PI / 2;
     this.ground.receiveShadow = true;
+    // 땅: 아래에 묻힌 기초가 흐리게 비친다
+    this.soil = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: C.bg, transparent: true, opacity: 0.72, depthWrite: false }));
+    this.soil.rotation.x = -Math.PI / 2;
+    this.soil.renderOrder = 1;
+    this.ground.renderOrder = 2;
     this.grid = new THREE.GridHelper(1, 1, C.grid, C.grid);
-    this.scene.add(this.ground, this.grid);
+    this.scene.add(this.soil, this.ground, this.grid);
 
     canvas.addEventListener("pointermove", (e) => {
       const r = canvas.getBoundingClientRect();
@@ -77,7 +83,8 @@ export class Viewer {
     this.renderer.setAnimationLoop(() => this.tick());
   }
 
-  setModel(m: LoadedModel) {
+  /** groundY: 땅의 높이. 주지 않으면 모델의 가장 낮은 곳 */
+  setModel(m: LoadedModel, groundY?: number) {
     if (this.model) {
       this.scene.remove(this.model.group);
       for (const e of this.edges) e.geometry.dispose();
@@ -104,12 +111,15 @@ export class Viewer {
     // 바닥과 그림자
     const g = radius * 6;
     this.ground.scale.set(g, g, 1);
-    this.ground.position.set(center.x, m.bbox.min.y - 0.02, center.z);
+    const gy = groundY ?? m.bbox.min.y;
+    this.ground.position.set(center.x, gy - 0.02, center.z);
+    this.soil.scale.set(g, g, 1);
+    this.soil.position.set(center.x, gy - 0.03, center.z);
     this.scene.remove(this.grid);
     const cell = radius > 60 ? 10 : radius > 25 ? 5 : 1;
     const div = Math.ceil((radius * 3) / cell);
     this.grid = new THREE.GridHelper(div * cell, div, C.grid, C.grid);
-    this.grid.position.set(center.x, m.bbox.min.y - 0.01, center.z);
+    this.grid.position.set(center.x, gy - 0.01, center.z);
     this.scene.add(this.grid);
     this.sun.position.copy(center).add(new THREE.Vector3(radius * 0.9, radius * 1.8, radius * 0.6));
     this.sun.target.position.copy(center);
@@ -128,8 +138,8 @@ export class Viewer {
     const sphere = this.model.bbox.getBoundingSphere(new THREE.Sphere());
     const vFov = THREE.MathUtils.degToRad(this.camera.fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * this.camera.aspect);
-    const dist = (sphere.radius / Math.sin(Math.min(vFov, hFov) / 2)) * 0.92;
-    const dir = new THREE.Vector3(1, 0.62, 1).normalize();
+    const dist = (sphere.radius / Math.sin(Math.min(vFov, hFov) / 2)) * (this.camera.aspect < 1 ? 1.02 : 0.92);
+    const dir = new THREE.Vector3(1, 0.5, 1).normalize();
     this.camera.position.copy(sphere.center).addScaledVector(dir, dist);
     this.camera.updateProjectionMatrix();
     this.controls.target.copy(sphere.center);
