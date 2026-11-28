@@ -1,4 +1,5 @@
-// 규칙 기반 공정 생성: 층 × 부재 종류 → 공종(trade) → 작업(task) → 선후행 → 위상정렬(CPM 전진 계산) → 요소별 start/end.
+// 규칙 기반 공정 생성: 층 × 부재 종류 → 공종(trade) → 작업(task) → 선후행 → 달력 위의 전진·후진 계산(CPM) → 요소별 start/end.
+// 시간 t는 착공일 0시부터 센 달력일이다. 작업 공기는 작업일로 세고, 양생은 달력일로 센다.
 // 값은 '개념' 수준의 기본값이며 UI에서 바꿀 수 있다. 수량·생산성 산출을 거친 공기가 아니다.
 import type { ElementRow, Storey } from "./ifc";
 
@@ -15,9 +16,9 @@ export const TRADE_LABEL: Record<Trade, string> = {
   misc: "기타",
 };
 
-export const TRADE_COLOR: Record<Trade, string> = {
-  foundation: "#8d6e63", vertical: "#c0392b", horizontal: "#e67e22", stair: "#d35400",
-  roof: "#8e44ad", envelope: "#2980b9", finish: "#27ae60", misc: "#7f8c8d",
+// 비가 오면 멈추는 공종(외부 작업). 마감과 기타는 실내 작업으로 본다.
+export const OUTDOOR: Record<Trade, boolean> = {
+  foundation: true, vertical: true, horizontal: true, stair: true, roof: true, envelope: true, finish: false, misc: false,
 };
 
 // 공종 매핑 규칙 (순서대로 첫 일치)
@@ -35,10 +36,10 @@ export const TRADE_RULES: TradeRule[] = [
 ];
 
 export interface Params {
-  foundationDays: number;  // 기초 전체
-  slabDays: number;        // 층당 수평재(슬래브·보) 타설·양생 포함 사이클
-  wallDays: number;        // 층당 수직재
-  curingDays: number;      // 콘크리트 양생(회색 표시) — 수평재에 적용
+  foundationDays: number;  // 기초 전체 (작업일)
+  slabDays: number;        // 층당 수평재(슬래브·보) (작업일)
+  wallDays: number;        // 층당 수직재 (작업일)
+  curingDays: number;      // 수평재 타설 뒤 다음 공정이 기다리는 기간 (달력일)
   roofDays: number;
   envelopeDays: number;    // 층당 창호·외피
   finishDays: number;      // 층당 마감
@@ -48,33 +49,122 @@ export const DEFAULT_PARAMS: Params = {
   foundationDays: 10, slabDays: 4, wallDays: 3, curingDays: 3, roofDays: 6, envelopeDays: 4, finishDays: 6, envelopeLag: 1,
 };
 export const PARAM_META: { key: keyof Params; label: string; min: number; max: number; step: number; unit: string }[] = [
-  { key: "foundationDays", label: "기초 공기", min: 3, max: 30, step: 1, unit: "일" },
+  { key: "foundationDays", label: "기초", min: 3, max: 30, step: 1, unit: "일" },
   { key: "wallDays", label: "층당 수직재", min: 1, max: 10, step: 1, unit: "일" },
   { key: "slabDays", label: "층당 수평재", min: 1, max: 10, step: 1, unit: "일" },
-  { key: "curingDays", label: "양생(회색 표시)", min: 0, max: 7, step: 1, unit: "일" },
+  { key: "curingDays", label: "수평재 양생", min: 0, max: 14, step: 1, unit: "일" },
   { key: "roofDays", label: "지붕", min: 1, max: 20, step: 1, unit: "일" },
   { key: "envelopeDays", label: "층당 외피·창호", min: 1, max: 15, step: 1, unit: "일" },
   { key: "finishDays", label: "층당 마감", min: 1, max: 30, step: 1, unit: "일" },
   { key: "envelopeLag", label: "외피 착수 지연(층)", min: 0, max: 3, step: 1, unit: "층" },
 ];
 
+// ── 현장 조건: 착공일, 주간 작업일, 우천 ─────────────────────────────
+export interface Site {
+  startDate: string;      // yyyy-mm-dd
+  workweek: 5 | 6 | 7;    // 5 = 토·일 휴무, 6 = 일요일 휴무, 7 = 휴무 없음
+  rainDays: number;       // 한 달에 비로 외부 작업을 쉬는 날 수(가정). 달 안에 고르게 놓는다.
+}
+export type DayKind = "work" | "off" | "rain";
+const MS_DAY = 86400000;
+const EPS = 1e-9;
+
+export class Calendar {
+  private t0: number;
+  private cache = new Map<number, DayKind>();
+  site: Site;
+  constructor(site: Site) {
+    this.site = site;
+    const [y, m, d] = site.startDate.split("-").map(Number);
+    this.t0 = Date.UTC(y, (m || 1) - 1, d || 1);
+  }
+  /** 착공 뒤 k번째 날(0부터)의 날짜 */
+  date(k: number): Date { return new Date(this.t0 + k * MS_DAY); }
+  /** 외부 작업 기준의 날 종류. 실내 작업에는 'rain'이 작업일이다. */
+  kind(k: number): DayKind {
+    let v = this.cache.get(k);
+    if (v) return v;
+    const dt = this.date(k);
+    const dow = dt.getUTCDay();
+    const n = this.site.rainDays;
+    const dom = dt.getUTCDate();
+    if ((this.site.workweek <= 6 && dow === 0) || (this.site.workweek === 5 && dow === 6)) v = "off";
+    else if (n > 0 && dom <= 30 && Math.floor((dom * n) / 30) !== Math.floor(((dom - 1) * n) / 30)) v = "rain";
+    else v = "work";
+    this.cache.set(k, v);
+    return v;
+  }
+  isWork(k: number, outdoor: boolean): boolean {
+    const v = this.kind(k);
+    return v === "work" || (v === "rain" && !outdoor);
+  }
+  /** a와 b 사이에 들어 있는 작업일 수 */
+  workBetween(a: number, b: number, outdoor: boolean): number {
+    let w = 0;
+    for (let k = Math.floor(a + EPS); k < b - EPS; k++) {
+      if (this.isWork(k, outdoor)) w += Math.min(b, k + 1) - Math.max(a, k);
+    }
+    return w;
+  }
+  /** t 이후 처음으로 일할 수 있는 시각 */
+  snap(t: number, outdoor: boolean): number {
+    let k = Math.floor(t + EPS);
+    if (this.isWork(k, outdoor)) return t;
+    while (!this.isWork(++k, outdoor)) { /* 다음 작업일까지 */ }
+    return k;
+  }
+  /** t에서 시작해 작업일 w일을 채운 시각 */
+  advance(t: number, w: number, outdoor: boolean): number {
+    if (w <= EPS) return t;
+    let rem = w;
+    for (let k = Math.floor(t + EPS); ; k++) {
+      if (!this.isWork(k, outdoor)) continue;
+      const s = Math.max(t, k);
+      const avail = k + 1 - s;
+      if (rem <= avail + EPS) return s + rem;
+      rem -= avail;
+    }
+  }
+  /** t에 끝나려면 늦어도 언제 시작해야 하는가 (작업일 w일) */
+  retreat(t: number, w: number, outdoor: boolean): number {
+    if (w <= EPS) return t;
+    let rem = w;
+    for (let k = Math.ceil(t - EPS) - 1; ; k--) {
+      if (!this.isWork(k, outdoor)) continue;
+      const e = Math.min(t, k + 1);
+      const avail = e - k;
+      if (rem <= avail + EPS) return e - rem;
+      rem -= avail;
+    }
+  }
+}
+
 export interface Task {
   id: string;
   label: string;
   trade: Trade;
+  outdoor: boolean;
   storeyIndex: number;      // -1 = 전체
-  duration: number;
+  duration: number;         // 작업일 (지연 제외)
+  delay: number;            // 사용자가 넣은 지연 (작업일)
+  curing: number;           // 끝난 뒤 후속 작업이 기다리는 달력일
   preds: string[];
-  start: number;
+  start: number;            // 달력일
   end: number;
+  baseStart: number;        // 지연이 없을 때
+  baseEnd: number;
+  float: number;            // 준공을 밀지 않고 늦출 수 있는 작업일
+  lateStart: number;        // 준공을 밀지 않는 가장 늦은 시작 (달력일)
+  critical: boolean;
   elements: number[];       // expressID
-  curing: number;           // 양생 표시 일수
 }
 export interface ElementSchedule { expressID: number; task: string; trade: Trade; start: number; end: number; curingEnd: number }
 export interface Schedule {
   tasks: Task[];
   byElement: Map<number, ElementSchedule>;
-  totalDays: number;
+  totalDays: number;        // 준공 시각(달력일)
+  baseTotalDays: number;    // 지연이 없을 때의 준공 시각
+  calendar: Calendar;
   rulesText: string[];
   unclassified: ElementRow[];
 }
@@ -89,12 +179,37 @@ export function classify(rows: ElementRow[], storeys: Storey[]): Map<number, Tra
   return out;
 }
 
-export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params): Schedule {
+interface Times { es: Map<string, number>; ef: Map<string, number>; ls: Map<string, number>; total: number }
+
+/** 전진 계산으로 가장 이른 시작·종료를, 후진 계산으로 가장 늦은 시작을 구한다. */
+function solve(order: Task[], byId: Map<string, Task>, cal: Calendar, delays: Record<string, number>): Times {
+  const dur = (t: Task) => t.duration + Math.max(0, delays[t.id] ?? 0);
+  const es = new Map<string, number>(), ef = new Map<string, number>(), ls = new Map<string, number>();
+  for (const t of order) {
+    let s = 0;
+    for (const p of t.preds) s = Math.max(s, ef.get(p)! + byId.get(p)!.curing);
+    s = cal.snap(s, t.outdoor);
+    es.set(t.id, s);
+    ef.set(t.id, cal.advance(s, dur(t), t.outdoor));
+  }
+  const total = Math.max(0, ...ef.values());
+  const succs = new Map<string, string[]>();
+  for (const t of order) for (const p of t.preds) succs.set(p, [...(succs.get(p) ?? []), t.id]);
+  for (let i = order.length - 1; i >= 0; i--) {
+    const t = order[i];
+    const lf = Math.min(total, ...(succs.get(t.id) ?? []).map((s) => ls.get(s)! - t.curing));
+    ls.set(t.id, cal.retreat(lf, dur(t), t.outdoor));
+  }
+  return { es, ef, ls, total };
+}
+
+export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params, site: Site, delays: Record<string, number> = {}): Schedule {
   const trades = classify(rows, storeys);
   const n = storeys.length;
   const tasks = new Map<string, Task>();
   const mk = (id: string, label: string, trade: Trade, storeyIndex: number, duration: number, preds: string[], curing = 0) => {
-    tasks.set(id, { id, label, trade, storeyIndex, duration, preds, start: 0, end: 0, elements: [], curing });
+    tasks.set(id, { id, label, trade, outdoor: OUTDOOR[trade], storeyIndex, duration, delay: 0, curing, preds,
+      start: 0, end: 0, baseStart: 0, baseEnd: 0, float: 0, lateStart: 0, critical: false, elements: [] });
   };
   const sName = (i: number) => (i >= 0 && i < n ? storeys[i].name : "전체");
 
@@ -137,7 +252,7 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params):
   while (changed) {
     changed = false;
     for (const t of [...tasks.values()]) {
-      if (t.elements.length === 0 && t.id !== "FDN") {
+      if (t.elements.length === 0) {
         for (const o of tasks.values()) {
           if (o.preds.includes(t.id)) o.preds = [...new Set(o.preds.filter((x) => x !== t.id).concat(t.preds))];
         }
@@ -146,15 +261,11 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params):
       }
     }
   }
-  if (tasks.get("FDN")?.elements.length === 0) {
-    // 기초가 없는 모델: 기초 노드는 0일로 유지(시작점 표시용)
-    tasks.get("FDN")!.duration = 0;
-  }
 
-  // 위상정렬 + 전진 계산
+  // 위상정렬
   const order: Task[] = [];
   const indeg = new Map<string, number>();
-  for (const t of tasks.values()) indeg.set(t.id, t.preds.filter((pr) => tasks.has(pr)).length);
+  for (const t of tasks.values()) indeg.set(t.id, t.preds.length);
   const q = [...tasks.values()].filter((t) => indeg.get(t.id) === 0);
   while (q.length) {
     q.sort((a, b) => a.storeyIndex - b.storeyIndex);
@@ -167,34 +278,44 @@ export function buildSchedule(rows: ElementRow[], storeys: Storey[], p: Params):
       }
     }
   }
-  for (const t of order) {
-    t.start = Math.max(0, ...t.preds.filter((pr) => tasks.has(pr)).map((pr) => tasks.get(pr)!.end));
-    t.end = t.start + t.duration;
-  }
-  const totalDays = Math.max(1, ...order.map((t) => t.end));
 
-  // 요소별 시각: 작업 안에서 높이(elevation)·ID 순으로 균등 분산
+  // 기준 공정(지연 없음)과 현재 공정(지연 반영)
+  const cal = new Calendar(site);
+  const base = solve(order, tasks, cal, {});
+  const cur = solve(order, tasks, cal, delays);
+  order.forEach((t) => {
+    t.delay = Math.max(0, delays[t.id] ?? 0);
+    t.baseStart = base.es.get(t.id)!;
+    t.baseEnd = base.ef.get(t.id)!;
+    t.start = cur.es.get(t.id)!;
+    t.end = cur.ef.get(t.id)!;
+    t.lateStart = Math.max(t.start, cur.ls.get(t.id)!);
+    t.float = cal.workBetween(t.start, t.lateStart, t.outdoor);
+    t.critical = t.float < 0.01;
+  });
+
+  // 요소별 시각: 작업 안에서 ID 순으로 균등 분산
   const byElement = new Map<number, ElementSchedule>();
-  const rowById = new Map(rows.map((r) => [r.expressID, r]));
   for (const t of order) {
     const els = t.elements.slice().sort((a, b) => a - b);
-    const m = els.length;
-    const span = Math.max(t.duration, 0.01);
+    const m = Math.max(els.length, 1);
+    const d = t.duration + t.delay;
     els.forEach((id, k) => {
-      const s = t.start + (span * k) / Math.max(m, 1);
-      const e = t.start + (span * (k + 1)) / Math.max(m, 1);
-      byElement.set(id, { expressID: id, task: t.id, trade: t.trade, start: s, end: e, curingEnd: e + (t.curing ?? 0) });
+      const s = cal.advance(t.start, (d * k) / m, t.outdoor);
+      const e = cal.advance(t.start, (d * (k + 1)) / m, t.outdoor);
+      byElement.set(id, { expressID: id, task: t.id, trade: t.trade, start: s, end: e, curingEnd: e + t.curing });
     });
-    void rowById;
   }
 
   const rulesText = [
     "기초 → 1층 수평재 → 1층 수직재 → 2층 수평재 → … → 지붕 (층별 골조 사이클)",
+    `수평재(슬래브·보)를 친 뒤 ${p.curingDays}일 동안 양생하고, 그 뒤에 다음 공정을 시작한다. 양생은 쉬는 날에도 진행된다`,
     `외피·창호는 해당 층 위로 ${p.envelopeLag}개 층의 수직재가 끝난 뒤 시작 (최상층은 지붕 후)`,
     "마감은 그 층의 외피·창호와 지붕이 모두 끝난 뒤 시작",
-    `수평재(슬래브·보)는 타설 후 ${p.curingDays}일 동안 '양생 중'으로 회색 표시`,
+    "비가 오는 날에는 기초·골조·지붕·외피 작업을 쉬고, 마감은 계속한다",
     "같은 작업 안의 요소는 ID 순으로 균등하게 나누어 순차 등장 (실제 시공 구역 분할이 아님)",
   ];
 
-  return { tasks: order, byElement, totalDays, rulesText, unclassified };
+  const tasksOut = order.slice().sort((a, b) => a.baseStart - b.baseStart || order.indexOf(a) - order.indexOf(b));
+  return { tasks: tasksOut, byElement, totalDays: Math.max(1, cur.total), baseTotalDays: Math.max(1, base.total), calendar: cal, rulesText, unclassified };
 }

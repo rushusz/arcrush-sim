@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>공정 시뮬레이터 v0.1 — arcrush</title>
+    <title>공정 시뮬레이터 v0.2 — arcrush</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.png" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -18,7 +18,7 @@
   </head>
   <body>
     <header id="top">
-      <div class="brand"><a class="wm" href="https://arcrush.kr" aria-label="arcrush"><i class="a">ar</i><i class="c">c</i><i class="r">rush</i></a> <span class="sep">·</span> 공정 시뮬레이터 <span class="ver">v0.1</span></div>
+      <div class="brand"><a class="wm" href="https://arcrush.kr" aria-label="arcrush"><i class="a">ar</i><i class="c">c</i><i class="r">rush</i></a> <span class="sep">·</span> 공정 시뮬레이터 <span class="ver">v0.2</span></div>
       <div class="controls">
         <label>샘플
           <select id="model-select">
@@ -34,7 +34,15 @@
     <main>
       <aside id="left">
         <h2>공정표 <small id="gantt-meta"></small></h2>
+        <div id="summary"></div>
         <div id="gantt"></div>
+        <div id="gantt-legend">
+          <span><i class="lg lg-crit"></i>주공정</span>
+          <span><i class="lg lg-norm"></i>여유 있는 작업</span>
+          <span><i class="lg lg-float"></i>여유</span>
+          <span><i class="lg lg-base"></i>지연 전</span>
+        </div>
+        <div id="task-detail"></div>
       </aside>
 
       <section id="viewport">
@@ -50,7 +58,11 @@
 
       <aside id="right">
         <h2>규칙</h2>
-        <p class="note">공정 순서는 모델의 층·부재 종류와 아래 규칙 표에서 자동으로 만듭니다. 수리·수량 산출을 거친 값이 아니며, 현장 조건에 따라 달라집니다.</p>
+        <p class="note">공정 순서는 모델의 층·부재 종류와 아래 규칙에서 자동으로 만든다. 공기와 쉬는 날은 직접 정하는 가정값이며, 수량 산출을 거친 값이 아니다.</p>
+        <h3>현장 조건</h3>
+        <div id="site"></div>
+        <p class="note small">비로 쉬는 날은 한 달 안에 고르게 놓는다. 실제 기상 자료가 아니다.</p>
+        <h3>공종별 공기 (작업일)</h3>
         <div id="params"></div>
         <h3>공종 매핑</h3>
         <table id="trade-table"></table>
@@ -58,6 +70,8 @@
         <ul id="rule-list"></ul>
         <h3>미분류</h3>
         <div id="unclassified" class="note">—</div>
+        <h3>샘플 모델 출처</h3>
+        <p class="note small">Duplex Apartment: BSI (2020) “Duplex Apartment Test Files,” buildingSMART International, CC BY 4.0. <a href="https://github.com/buildingsmart-community/Community-Sample-Test-Files" target="_blank" rel="noopener">저장소</a><br />AC20-FZK-Haus: Karlsruhe Institute of Technology (KIT)</p>
       </aside>
     </main>
 
